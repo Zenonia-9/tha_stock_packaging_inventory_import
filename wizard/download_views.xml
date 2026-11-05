@@ -9,6 +9,7 @@
                     <field name="quant_ids" invisible="1"/>
                     <field name="selected_count" invisible="not selected_count"/>
                     <field name="location_ids" widget="many2many_tags" invisible="selected_count" options="{'no_create': True, 'no_open': True}"/>
+                    <field name="all_products" invisible="selected_count"/>
                 </group>
                 <p invisible="selected_count">No locations selected = all internal locations.</p>
                 <p>Lot/serial products need existing inventory lines.</p>

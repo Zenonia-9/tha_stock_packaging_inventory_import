@@ -44,7 +44,7 @@ class InventoryCountTemplate(models.Model):
         return super().unlink()
 
     @api.model
-    def _export_locations(self, location):
+    def _export_locations(self, location, all_products=False):
         require_manager(self.env)
         locations = location or self.env['stock.location'].search([
             ('usage', '=', 'internal'), ('active', '=', True), ('company_id', '=', self.env.company.id)])
@@ -58,7 +58,7 @@ class InventoryCountTemplate(models.Model):
             ('product_id', 'in', products.ids)], limit=MAX_ROWS + 1)
         entries = list(quants)
         present = {(q.product_id.id, q.location_id.id) for q in quants}
-        untracked = products.filtered(lambda product: product.tracking == 'none')
+        untracked = products.filtered(lambda product: product.tracking == 'none') if all_products else products.browse([])
         for loc in locations:
             for product in untracked:
                 if (product.id, loc.id) not in present:

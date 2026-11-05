@@ -1,5 +1,22 @@
 # THA validation
 
+## Optional All Products: 19.0.1.1.2 (2026-11-05)
+
+- Added All Products, unchecked by default, below Locations.
+- Unchecked exports only existing inventory lines. Checked includes every eligible
+  product at each selected location, including products without stock history.
+- Selected inventory lines still take precedence; blank locations still mean all
+  internal locations. Existing lot/serial requirements and import safeguards remain.
+- Regression scenario covers 10 products: 3 in Main, 5 in Sub, 2 nowhere;
+  expected exports are 3 existing-only, 10 Main/all-products, 20 Main+Sub/all-products,
+  with Main import updating 3 lines and creating 7.
+- Python/XML/manifest and whitespace checks passed.
+- THA upgrade passed with 0 failed, 0 errors of 24 tests (09:04:35 UTC).
+  The 10-product import scenario passed. Odoo restarted after the upgrade.
+- Live ORM checks confirmed the wizard field, unchecked default, installed version
+  19.0.1.1.2, and successful HTTP startup in the project log.
+
+
 ## Compact actions and location pills: 19.0.1.1.1 (2026-11-05)
 
 - Shortened Physical Inventory buttons to Download Counts and Upload Counts.

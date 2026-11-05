@@ -9,8 +9,9 @@ changing on-hand quantity, or posting valuation entries.
 1. Select the correct company. Open Inventory → Operations → Physical Inventory.
 2. Click **Download Counts**. Selected saved lines export only those lines.
    With no selection, choose one or more Locations using the pills, or leave them blank for all active
-   internal locations in the current company. Every active stock-managed product
-   available to that company is included at each location, including products with no stock history.
+   internal locations in the current company. By default, only existing inventory lines are exported. Enable **All Products**
+   to include every active stock-managed product available to the company at each selected
+   location, including products with no stock history.
    Products requiring lot/serial tracking need an existing inventory line with that identity.
 3. Enter numbers in the yellow count cells. Product, location, inventory unit,
    and count fields come first; lot/serial, stock package, and owner details

@@ -342,7 +342,7 @@ class TestPackagingInventory(TransactionCase):
         fresh = self._template(quants | new_quant)
         self.assertIn(new_quant.id, [row['identity']['quant_id'] for row in fresh.snapshot['rows'].values()])
 
-    def _location_template(self, location, products=None):
+    def _location_template(self, location, products=None, all_products=True):
         from unittest.mock import patch
         product_model = type(self.env['product.product'])
         original_search = product_model.search
@@ -350,7 +350,7 @@ class TestPackagingInventory(TransactionCase):
         def product_search(records, domain, *args, **kwargs):
             return original_search(records, domain + [('id', 'in', eligible.ids)], *args, **kwargs)
         with patch.object(product_model, 'search', product_search):
-            return self.templates._export_locations(location)
+            return self.templates._export_locations(location, all_products=all_products)
 
     def test_missing_product_roundtrip_and_race(self):
         product = self.env['product.product'].create({'name': 'New count product', 'is_storable': True})
@@ -430,3 +430,39 @@ class TestPackagingInventory(TransactionCase):
             mocked.return_value = self._template()
             self.assertEqual(wizard.action_download()['type'], 'ir.actions.act_url')
             self.assertEqual(mocked.call_args.args[1], locations)
+
+    def test_all_products_ten_products_two_locations(self):
+        from unittest.mock import patch
+        main = self.location.copy({'name': 'All products Main'})
+        sub = self.location.copy({'name': 'All products Sub'})
+        products = self.env['product.product'].create([
+            {'name': 'All product %s' % index, 'is_storable': True} for index in range(10)])
+        existing = self.env['stock.quant'].create([
+            {'product_id': product.id, 'location_id': main.id, 'quantity': 1}
+            for product in products[:3]] + [
+            {'product_id': product.id, 'location_id': sub.id, 'quantity': 1}
+            for product in products[3:8]])
+        model = type(self.env['product.product'])
+        original = model.search
+        def search(records, domain, *args, **kwargs):
+            return original(records, domain + [('id', 'in', products.ids)], *args, **kwargs)
+        with patch.object(model, 'search', search):
+            normal = self.templates._export_locations(main)
+            self.assertEqual(len(normal.snapshot['rows']), 3)
+            main_sheet = self.templates._export_locations(main, all_products=True)
+            self.assertEqual(len(main_sheet.snapshot['rows']), 10)
+            self.assertEqual(sum(bool(row['identity']['quant_id']) for row in main_sheet.snapshot['rows'].values()), 3)
+            both = self.templates._export_locations(main | sub, all_products=True)
+            self.assertEqual(len(both.snapshot['rows']), 20)
+            batch = self._preview(main_sheet, {0: {5: 2}, **{q.id: {5: 2} for q in existing if q.location_id == main}})
+            self.assertEqual(len(batch.line_ids.filtered('is_new')), 7)
+            batch.action_confirm()
+            self.assertEqual(len(batch.line_ids.quant_id), 10)
+            self.assertEqual(set(batch.line_ids.quant_id.mapped('location_id').ids), {main.id})
+        wizard = self.env['tha.inventory.count.download'].create({'location_ids': [Command.set(main.ids)]})
+        self.assertFalse(wizard.all_products)
+        with patch.object(type(self.templates), '_export_locations', autospec=True) as mocked:
+            mocked.return_value = main_sheet
+            wizard.all_products = True
+            wizard.action_download()
+            self.assertTrue(mocked.call_args.kwargs['all_products'])
