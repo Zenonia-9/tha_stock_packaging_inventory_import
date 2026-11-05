@@ -170,28 +170,32 @@ class InventoryCountTemplate(models.Model):
         book = xlsxwriter.Workbook(output, {'in_memory': True, 'strings_to_formulas': False,
                                            'strings_to_urls': False})
         sheet = book.add_worksheet('Counts')
-        header = book.add_format({'bold': True, 'bg_color': '#E7E6E6', 'text_wrap': True})
-        label = book.add_format({'text_wrap': True, 'valign': 'vcenter', 'locked': True})
+        header = book.add_format({'bold': True, 'bg_color': '#E7E6E6', 'text_wrap': True, 'locked': False})
+        label = book.add_format({'text_wrap': True, 'valign': 'vcenter', 'locked': False})
         count = book.add_format({'locked': False, 'bg_color': '#FFF2CC', 'num_format': '0.########'})
-        unused = book.add_format({'bg_color': '#E7E6E6', 'locked': True})
+        unused = book.add_format({'bg_color': '#E7E6E6', 'locked': False})
+        metadata_format = book.add_format({'locked': True})
         headers = self._headers(max_slots)
         visible_columns = 8 + max_slots * 2
-        sheet.write_row(0, 0, headers, header)
+        sheet.write_row(0, 0, headers[:visible_columns], header)
+        sheet.write_row(0, visible_columns, headers[visible_columns:], metadata_format)
         sheet.set_row(0, 30)
-        sheet.set_column(0, 0, 18)
-        sheet.set_column(1, 1, 45)
-        sheet.set_column(2, 2, 30)
-        sheet.set_column(3, 3, 18)
-        sheet.set_column(4, 4, 14)
+        sheet.set_column(0, 0, 18, label)
+        sheet.set_column(1, 1, 45, label)
+        sheet.set_column(2, 2, 30, label)
+        sheet.set_column(3, 3, 18, label)
+        sheet.set_column(4, 4, 14, label)
         for slot in range(max_slots):
-            sheet.set_column(5 + slot * 2, 5 + slot * 2, 25)
-            sheet.set_column(6 + slot * 2, 6 + slot * 2, 14)
+            sheet.set_column(5 + slot * 2, 5 + slot * 2, 25, label)
+            sheet.set_column(6 + slot * 2, 6 + slot * 2, 14, label)
         detail_start = 5 + max_slots * 2
-        sheet.set_column(detail_start, detail_start + 2, 20)
+        sheet.set_column(detail_start, detail_start + 2, 20, label)
         sheet.set_column(visible_columns, len(headers) - 1, 12, None, {'hidden': True})
         for row_index, row in enumerate(snapshot['rows'].values(), start=1):
             sheet.set_row(row_index, 34)
-            sheet.write_row(row_index, 0, self._row_values(row, max_slots), label)
+            values = self._row_values(row, max_slots)
+            sheet.write_row(row_index, 0, values[:visible_columns], label)
+            sheet.write_row(row_index, visible_columns, values[visible_columns:], metadata_format)
             for column in [4] + [6 + index * 2 for index in range(max_slots)]:
                 is_unused = column != 4 and (column - 6) // 2 >= len(row['slots'])
                 sheet.write_blank(row_index, column, None, unused if is_unused else count)
@@ -209,10 +213,10 @@ class InventoryCountTemplate(models.Model):
         guide.set_column(0, 0, 110)
         for index, text in enumerate([
             'Enter counts only in the yellow cells. Packaging names and sizes are already filled in.',
-            'Each row identifies an existing or missing inventory line. Do not copy rows or change labels.',
+            'Visible cells allow copy/paste. Visible labels are for reference; hidden IDs identify each row.',
             'Leave every count blank to skip a line. On a counted line, blank packaging counts mean zero.',
-            'Enter 0 in Loose Count to record a zero physical count. Do not enter quantities in gray cells.',
-            'Upload this file using Upload Packaging Counts in Physical Inventory. Review before confirming.',
+            'Enter 0 in Loose Count to record zero. Gray unused cells are ignored, even when pasted into.',
+            'Keep headers and hidden metadata unchanged. Use Upload Counts in Physical Inventory and review before confirming.',
             'Confirmation updates Counted Quantity only. Use the normal Apply action to adjust stock.',
             'Download a fresh sheet after products or packaging conversions change.',
         ]):
@@ -339,8 +343,8 @@ class InventoryCountTemplate(models.Model):
                     raise UserError(_('Row %s: this inventory line was not in the exported template.', excel_row))
                 expected = template._row_values(row, max_slots)
                 if any((value if value is not None else '') != (expected[index] if expected[index] is not None else '')
-                       for index, value in enumerate(values) if index not in count_columns):
-                    raise UserError(_('Row %s: product, location, packaging labels or hidden identities were changed.', excel_row))
+                       for index, value in enumerate(values) if index >= hidden_start):
+                    raise UserError(_('Row %s: hidden import identities were changed.', excel_row))
                 counts = []
                 for column in sorted(count_columns):
                     value = values[column]
@@ -351,7 +355,7 @@ class InventoryCountTemplate(models.Model):
                     else:
                         index = (column - 6) // 2
                         if index >= len(row['slots']):
-                            raise UserError(_('Row %s: a count was entered in an unused packaging slot.', excel_row))
+                            continue
                         entry = dict(row['slots'][index])
                     if cells[column].data_type == 'f' or isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                         raise UserError(_('Row %s: enter a nonnegative finite number, not text or a formula.', excel_row))

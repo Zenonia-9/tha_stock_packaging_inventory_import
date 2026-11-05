@@ -16,8 +16,9 @@ changing on-hand quantity, or posting valuation entries.
 3. Enter numbers in the yellow count cells. Product, location, inventory unit,
    and count fields come first; lot/serial, stock package, and owner details
    follow the count fields. Active product packagings are ordered by conversion
-   size. Gray slots are unused. Names and identities are protected against
-   accidental editing. Row heights and column widths can be adjusted, and
+   size. Gray slots are unused. Visible cells, including gray unused cells, allow copy/paste. Hidden metadata
+   stays locked. Visible labels are ignored on import; identities and conversions
+   come from the saved template. Keep column headers unchanged. Row heights and column widths can be adjusted, and
    columns can be hidden or unhidden. This includes the intentionally hidden
    technical ID columns. No formulas, dropdowns or macros are required. The standard `.xlsx`
    format is designed for Excel 2016; native Excel 2016 interaction has not been
@@ -49,8 +50,8 @@ Different lots, serials, locations, stock packages and owners retain separate ro
 Serial-number totals must be zero or one; tracked counts require an existing lot.
 
 Counts must be finite nonnegative numbers. Text, formulas, duplicate template-row
-IDs, modified identifying labels, unexpected columns and unused-slot counts are
-rejected. Blank rows/products are never reset to zero. Omitted rows remain untouched.
+IDs, modified hidden identities and unexpected columns are rejected. Visible label edits
+and values pasted into gray unused slots are ignored. Blank rows/products are never reset to zero. Omitted rows remain untouched.
 
 Inventory administrators can use these actions. Multi-company rules and normal
 stock quant access rights apply. All rows validate before any write, and ORM row

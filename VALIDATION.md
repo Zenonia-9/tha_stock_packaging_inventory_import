@@ -1,5 +1,21 @@
 # THA validation
 
+## Copy/paste-friendly count sheets: 19.0.1.1.3 (2026-11-05)
+
+- Unlocked visible columns and cells, including unused gray slots and reference
+  labels. Hidden identity columns and the hidden metadata sheet remain locked.
+- Import ignores visible reference-label changes and any values in unused gray
+  slots, including text/formulas. Only valid count slots contribute to totals.
+- Hidden identities, headers, duplicate rows, numeric count validation and live
+  product/packaging checks remain enforced. Blank valid count slots still skip rows.
+- Updated workbook instructions and regression tests for unlocked gray slots,
+  ignored pasted values/labels, and protected hidden identities.
+- Python/XML/manifest and whitespace checks passed. THA upgrade completed with
+  0 failed, 0 errors of 24 tests (10:26:34 UTC). Odoo restarted afterward.
+- Existing downloaded files retain their protection; download a fresh workbook.
+  Native Excel copy/paste was not directly exercised.
+
+
 ## Optional All Products: 19.0.1.1.2 (2026-11-05)
 
 - Added All Products, unchecked by default, below Locations.

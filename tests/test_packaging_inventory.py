@@ -101,20 +101,33 @@ class TestPackagingInventory(TransactionCase):
         plain = self.env['product.product'].create({'name': 'Plain count', 'is_storable': True, 'uom_id': self.unit.id})
         quant = self.env['stock.quant'].create({'product_id': plain.id, 'location_id': self.location.id})
         template = self._template(self.quants | quant)
+        book = openpyxl.load_workbook(io.BytesIO(base64.b64decode(template.file_data)))
+        gray_row = next(index for index, row in enumerate(template.snapshot['rows'].values(), 2)
+                        if row['identity']['quant_id'] == quant.id)
+        self.assertFalse(book['Counts'].cell(gray_row, 7).protection.locked)
+        book.close()
         for value in (-1, 'two', True, '=1+1'):
             with self.subTest(value=value), self.assertRaises(UserError):
                 self._preview(template, {self.quants[0].id: {5: value}})
-        with self.assertRaisesRegex(UserError, 'unused packaging'):
+        with self.assertRaisesRegex(UserError, 'No counts'):
             self._preview(template, {quant.id: {7: 0}})
+        for value in (99, 'pasted text', '=1+1', -5):
+            batch = self._preview(template, {quant.id: {5: 3, 7: value}})
+            self.assertEqual(batch.line_ids.new_count, 3)
         with self.assertRaisesRegex(UserError, 'too large'):
             self._preview(template, {self.quants[0].id: {7: 1e308, 9: 1e308}})
 
     def test_modified_identities_headers_and_duplicate_rows(self):
         template = self._template()
-        for column in (1, 2, 3, 4, 6, 8, 10, 11, 12, 13, 14, 15, 19, 20):
+        for column in (13, 14, 15, 16, 17, 18, 19, 20, 21):
             with self.subTest(column=column), self.assertRaises(UserError):
                 self._preview(template, {self.quants[0].id: {5: 1}},
                               lambda book, col=column: book['Counts'].cell(2, col, 'Changed'))
+        for column in (1, 2, 3, 4, 6, 8, 10, 11, 12):
+            batch = self._preview(template, {self.quants[0].id: {5: 1}},
+                                  lambda book, col=column: book['Counts'].cell(2, col, 'Pasted label'))
+            self.assertEqual(batch.line_ids.new_count, 1)
+            self.assertEqual(batch.line_ids.quant_id, self.quants[0])
         def duplicate(book):
             sheet = book['Counts']
             sheet.append([cell.value for cell in sheet[2]])
@@ -247,7 +260,10 @@ class TestPackagingInventory(TransactionCase):
         self.assertFalse(sheet.protection.formatRows)
         self.assertFalse(sheet.protection.formatColumns)
         self.assertFalse(sheet['E2'].protection.locked)
-        self.assertTrue(sheet['B2'].protection.locked)
+        self.assertFalse(sheet['B2'].protection.locked)
+        self.assertFalse(sheet.column_dimensions['A'].protection.locked)
+        self.assertTrue(all(not cell.protection.locked for row in sheet.iter_rows(max_col=12) for cell in row))
+        self.assertTrue(all(cell.protection.locked for row in sheet.iter_rows(min_col=13) for cell in row))
         self.assertEqual([sheet.cell(1, column).value for column in range(1, 13)], [
             'Internal Reference', 'Product', 'Location', 'Inventory Unit', 'Loose Count',
             'Packaging 1', 'Count 1', 'Packaging 2', 'Count 2',
