@@ -44,7 +44,8 @@ class TestPackagingInventory(TransactionCase):
         sheet = book['Counts']
         hidden = 8 + template.snapshot['max_slots'] * 2
         for row in range(2, sheet.max_row + 1):
-            quant_id = sheet.cell(row, hidden + 1).value
+            row_id = sheet.cell(row, hidden + 1).value
+            quant_id = template.snapshot['rows'][str(row_id)]['identity']['quant_id']
             for column, value in (edits or {}).get(quant_id, {}).items():
                 sheet.cell(row, column, value)
         if mutate:
@@ -178,7 +179,7 @@ class TestPackagingInventory(TransactionCase):
         batch = self._preview(template, {self.quants[0].id: {5: 10}})
         batch.action_confirm()  # An unused removed slot does not prevent a loose count.
         fresh = self._template()
-        self.assertEqual(len(fresh.snapshot['rows'][str(self.quants[0].id)]['slots']), 1)
+        self.assertEqual(len(next(row for row in fresh.snapshot['rows'].values() if row['identity']['quant_id'] == self.quants[0].id)['slots']), 1)
 
     def test_changed_counts_after_preview_and_atomic_validation(self):
         template = self._template()
@@ -243,8 +244,8 @@ class TestPackagingInventory(TransactionCase):
         self.assertEqual(sheet.max_row, 3)
         self.assertEqual(sheet.max_column, 21)
         self.assertTrue(sheet.protection.sheet)
-        self.assertTrue(sheet.protection.formatRows)
-        self.assertTrue(sheet.protection.formatColumns)
+        self.assertFalse(sheet.protection.formatRows)
+        self.assertFalse(sheet.protection.formatColumns)
         self.assertFalse(sheet['E2'].protection.locked)
         self.assertTrue(sheet['B2'].protection.locked)
         self.assertEqual([sheet.cell(1, column).value for column in range(1, 13)], [
@@ -279,8 +280,7 @@ class TestPackagingInventory(TransactionCase):
 
     def test_upload_wizard_and_physical_inventory_actions(self):
         download = self.quants.tha_action_download_packaging_counts()
-        self.assertEqual(download['type'], 'ir.actions.act_url')
-        self.assertIn('file_data', download['url'])
+        self.assertEqual(download['res_model'], 'tha.inventory.count.download')
         action = self.env['stock.quant'].tha_action_upload_packaging_counts()
         self.assertEqual(action['res_model'], 'tha.inventory.count.upload')
         # List buttons pass selected IDs, including an empty list, through RPC.
@@ -340,4 +340,81 @@ class TestPackagingInventory(TransactionCase):
         new_product = self.env['product.product'].create({'name': 'New Count Product', 'is_storable': True, 'uom_id': self.unit.id})
         new_quant = self.env['stock.quant'].create({'product_id': new_product.id, 'location_id': self.location.id})
         fresh = self._template(quants | new_quant)
-        self.assertIn(str(new_quant.id), fresh.snapshot['rows'])
+        self.assertIn(new_quant.id, [row['identity']['quant_id'] for row in fresh.snapshot['rows'].values()])
+
+    def _location_template(self, location, products=None):
+        from unittest.mock import patch
+        product_model = type(self.env['product.product'])
+        original_search = product_model.search
+        eligible = self.quants.product_id | (products or self.env['product.product'])
+        def product_search(records, domain, *args, **kwargs):
+            return original_search(records, domain + [('id', 'in', eligible.ids)], *args, **kwargs)
+        with patch.object(product_model, 'search', product_search):
+            return self.templates._export_locations(location)
+
+    def test_missing_product_roundtrip_and_race(self):
+        product = self.env['product.product'].create({'name': 'New count product', 'is_storable': True})
+        before = self.env['stock.quant'].search_count([])
+        moves = self.env['stock.move'].search_count([])
+        template = self._location_template(self.location, product)
+        self.assertEqual(self.env['stock.quant'].search_count([]), before)
+        batch = self._preview(template, {0: {5: 0}})
+        self.assertTrue(batch.line_ids)
+        self.assertTrue(all(batch.line_ids.mapped('is_new')))
+        self.assertEqual(self.env['stock.quant'].search_count([]), before)
+        batch.action_confirm()
+        self.assertTrue(all(batch.line_ids.mapped('quant_id')))
+        self.assertTrue(all(batch.line_ids.quant_id.mapped('inventory_quantity_set')))
+        self.assertFalse(any(batch.line_ids.quant_id.mapped('quantity')))
+        self.assertEqual(self.env['stock.move'].search_count([]), moves)
+        repeated = self._preview(template, {0: {5: 2}})
+        self.assertFalse(any(repeated.line_ids.mapped('is_new')))
+        repeated.action_confirm()
+        fresh = self.env['product.product'].create({'name': 'Race count product', 'is_storable': True})
+        template = self._location_template(self.location, fresh)
+        pending = self._preview(template, {0: {5: 1}})
+        self.env['stock.quant'].create({'product_id': fresh.id, 'location_id': self.location.id})
+        with self.assertRaisesRegex(UserError, 'appeared after preview'):
+            pending.action_confirm()
+
+    def test_location_wizard_and_legacy_template(self):
+        wizard = self.env['tha.inventory.count.download'].create({'quant_ids': [Command.set(self.quants.ids)]})
+        self.assertEqual(wizard.selected_count, 2)
+        self.assertEqual(wizard.action_download()['type'], 'ir.actions.act_url')
+        template = self._template()
+        snapshot = dict(template.snapshot)
+        snapshot['version'] = 1
+        snapshot['rows'] = {str(row['identity']['quant_id']): {k: v for k, v in row.items() if k != 'row_id'}
+                            for row in snapshot['rows'].values()}
+        from ..models.common import internal
+        internal(template).write({'snapshot': snapshot})
+        internal(template).write({'file_data': base64.b64encode(template._workbook())})
+        self._preview(template, {self.quants[0].id: {5: 3}}).action_confirm()
+        self.assertEqual(self.quants[0].inventory_quantity, 3)
+
+    def test_location_scope_tracking_limits_and_empty_selection(self):
+        from unittest.mock import patch
+        from ..models import count_template
+        product = self.env['product.product'].create({'name': 'Scope new product', 'is_storable': True})
+        tracked = product.copy({'name': 'Scope tracked', 'tracking': 'lot'})
+        other = self.location.copy({'name': 'Scope second location'})
+        template = self._location_template(self.location, product | tracked)
+        identities = [row['identity'] for row in template.snapshot['rows'].values()]
+        self.assertTrue(all(row['location_id'] == self.location.id for row in identities))
+        self.assertIn(product.id, [row['product_id'] for row in identities])
+        self.assertNotIn(tracked.id, [row['product_id'] for row in identities])
+        with patch.object(count_template, 'MAX_ROWS', 1):
+            with self.assertRaisesRegex(UserError, 'narrower'):
+                self._location_template(self.location, product)
+        action = call_kw(self.env['stock.quant'], 'tha_action_download_packaging_counts', [[]], {})
+        self.assertEqual(action['res_model'], 'tha.inventory.count.download')
+        # Limit the all-location fixture without changing the domain under test.
+        location_model = type(self.env['stock.location'])
+        original_search = location_model.search
+        def locations_search(records, domain, *args, **kwargs):
+            return original_search(records, domain + [('id', 'in', (self.location | other).ids)], *args, **kwargs)
+        with patch.object(location_model, 'search', locations_search):
+            all_locations = self._location_template(self.env['stock.location'], product | tracked)
+        new_rows = [row['identity'] for row in all_locations.snapshot['rows'].values()
+                    if row['identity']['product_id'] == product.id]
+        self.assertEqual({row['location_id'] for row in new_rows}, {self.location.id, other.id})

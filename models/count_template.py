@@ -44,17 +44,49 @@ class InventoryCountTemplate(models.Model):
         return super().unlink()
 
     @api.model
+    def _export_locations(self, location):
+        require_manager(self.env)
+        locations = location or self.env['stock.location'].search([
+            ('usage', '=', 'internal'), ('active', '=', True), ('company_id', '=', self.env.company.id)])
+        locations.check_access('read')
+        if any(loc.usage != 'internal' or not loc.active or loc.company_id != self.env.company for loc in locations):
+            raise UserError(_('Choose an active internal location in the current company.'))
+        products = self.env['product.product'].search([
+            ('is_storable', '=', True), ('company_id', 'in', [False, self.env.company.id])])
+        quants = self.env['stock.quant'].search([
+            ('location_id', 'in', locations.ids), ('company_id', '=', self.env.company.id),
+            ('product_id', 'in', products.ids)], limit=MAX_ROWS + 1)
+        entries = list(quants)
+        present = {(q.product_id.id, q.location_id.id) for q in quants}
+        untracked = products.filtered(lambda product: product.tracking == 'none')
+        for loc in locations:
+            for product in untracked:
+                if (product.id, loc.id) not in present:
+                    entries.append(self.env['stock.quant'].new({
+                        'product_id': product.id, 'location_id': loc.id, 'company_id': self.env.company.id}))
+                    if len(entries) > MAX_ROWS:
+                        raise UserError(_('The sheet exceeds %s rows. Choose a narrower Stock Location.', MAX_ROWS))
+        return self._export_entries(entries)
+
+    @api.model
     def _export_quants(self, quants):
         require_manager(self.env)
         quants = quants.exists()
         if not quants or len(quants) > MAX_ROWS:
             raise UserError(_('Select between 1 and %s existing inventory lines.', MAX_ROWS))
         quants.check_access('read')
+        return self._export_entries(list(quants))
+
+    def _export_entries(self, entries):
+        require_manager(self.env)
+        if not entries or len(entries) > MAX_ROWS:
+            raise UserError(_('The sheet must contain 1 to %s rows. Choose a narrower Stock Location.', MAX_ROWS))
         rows = {}
         max_slots = 0
         conversion_errors = {}
-        for quant in quants.sorted(lambda q: (q.location_id.display_name, q.product_id.display_name, q.id)):
-            check_quant(quant)
+        for index, quant in enumerate(sorted(entries, key=lambda q: (q.location_id.display_name, q.product_id.display_name, q.id if q._origin else 0)), 1):
+            if quant._origin:
+                check_quant(quant)
             product = quant.product_id
             unit = product.uom_id
             try:
@@ -74,8 +106,11 @@ class InventoryCountTemplate(models.Model):
                 })
             slots.sort(key=lambda slot: (slot['factor'], slot['name'], slot['uom_id']))
             max_slots = max(max_slots, len(slots))
-            rows[str(quant.id)] = {
-                'identity': identity(quant),
+            ident = identity(quant)
+            ident['quant_id'] = quant.id if quant._origin else 0
+            rows[str(index)] = {
+                'row_id': index,
+                'identity': ident,
                 'labels': [product.default_code or '', product.display_name,
                            quant.location_id.complete_name, quant.lot_id.name or '',
                            quant.package_id.name or '', quant.owner_id.display_name or '', unit.name],
@@ -85,7 +120,7 @@ class InventoryCountTemplate(models.Model):
             }
         if conversion_errors:
             raise UserError('\n\n'.join(conversion_errors.values()))
-        snapshot = {'version': 1, 'max_slots': max_slots, 'rows': rows}
+        snapshot = {'version': 2, 'max_slots': max_slots, 'rows': rows}
         template = internal(self).create({
             'name': _('Packaging count sheet — %s', fields.Date.today()),
             'token': uuid.uuid4().hex,
@@ -119,7 +154,8 @@ class InventoryCountTemplate(models.Model):
             values.extend([slot['label'] if slot else '', None])
         values.extend(labels[3:6])
         ident = row['identity']
-        values.extend(ident[key] for key in ('quant_id', 'product_id', 'location_id', 'lot_id',
+        values.append(row.get('row_id', ident['quant_id']))
+        values.extend(ident[key] for key in ('product_id', 'location_id', 'lot_id',
                                             'package_id', 'owner_id', 'inventory_uom_id'))
         values.extend(row['slots'][index]['uom_id'] if index < len(row['slots']) else 0
                       for index in range(max_slots))
@@ -173,7 +209,7 @@ class InventoryCountTemplate(models.Model):
         guide.set_column(0, 0, 110)
         for index, text in enumerate([
             'Enter counts only in the yellow cells. Packaging names and sizes are already filled in.',
-            'Use one row per existing inventory line. Do not copy rows or change product/location/unit labels.',
+            'Each row identifies an existing or missing inventory line. Do not copy rows or change labels.',
             'Leave every count blank to skip a line. On a counted line, blank packaging counts mean zero.',
             'Enter 0 in Loose Count to record a zero physical count. Do not enter quantities in gray cells.',
             'Upload this file using Upload Packaging Counts in Physical Inventory. Review before confirming.',
@@ -182,7 +218,7 @@ class InventoryCountTemplate(models.Model):
         ]):
             guide.write_string(index, 0, text)
         metadata = book.add_worksheet('_InventoryMetadata')
-        metadata.write_row(0, 0, ['Version', 1])
+        metadata.write_row(0, 0, ['Version', snapshot['version']])
         metadata.write_row(1, 0, ['Template Token', self.token])
         metadata.very_hidden()
         metadata.protect()
@@ -196,18 +232,17 @@ class InventoryCountTemplate(models.Model):
                 'url': '/web/content/tha.inventory.count.template/%s/file_data/Packaging%%20Counts.xlsx?download=true' % self.id}
 
     def _check_live(self, row, counts):
-        quant = self.env['stock.quant'].browse(row['identity']['quant_id'])
-        check_quant(quant, row['identity'])
-        unit = quant.product_id.uom_id
+        quant, product = self._resolve_row(row)
+        unit = product.uom_id
         if not unit.active or not math.isclose(unit.factor, row['inventory_factor'], rel_tol=1e-12) or unit.rounding != row['rounding']:
             raise UserError(_('The inventory unit or its precision changed. Download a fresh template.'))
-        allowed = quant.product_id.uom_ids
+        allowed = product.uom_ids
         converted = []
         for entry in counts:
             packaging = self.env['uom.uom'].browse(entry['uom_id']).exists()
             if not packaging or (packaging != unit and packaging not in allowed):
                 raise UserError(_('A counted packaging was removed from this product. Download a fresh template.'))
-            factor = conversion(packaging, unit, quant.product_id)
+            factor = conversion(packaging, unit, product)
             if not math.isclose(factor, entry['factor'], rel_tol=1e-12, abs_tol=1e-12):
                 raise UserError(_('A counted packaging conversion changed. Download a fresh template.'))
             converted.append(packaging._compute_quantity(entry['quantity'], unit, round=False))
@@ -218,11 +253,37 @@ class InventoryCountTemplate(models.Model):
         if not math.isfinite(total):
             raise UserError(_('The converted count is too large.'))
         total = float_round(total, precision_rounding=unit.rounding, rounding_method='HALF-UP')
-        if quant.product_id.tracking != 'none' and not quant.lot_id:
+        if product.tracking != 'none' and not quant.lot_id:
             raise UserError(_('A counted tracked product requires an existing lot or serial number on the inventory line.'))
-        if quant.product_id.tracking == 'serial' and total not in (0.0, 1.0):
+        if product.tracking == 'serial' and total not in (0.0, 1.0):
             raise UserError(_('A serial-number inventory line can only be counted as zero or one inventory unit.'))
         return quant, total
+
+    def _resolve_row(self, row):
+        ident = row['identity']
+        if ident['quant_id']:
+            quant = self.env['stock.quant'].browse(ident['quant_id'])
+            check_quant(quant, ident)
+            return quant, quant.product_id
+        product = self.env['product.product'].browse(ident['product_id']).exists()
+        location = self.env['stock.location'].browse(ident['location_id']).exists()
+        product.check_access('read')
+        location.check_access('read')
+        if (not product or not product.active or not product.is_storable or product.tracking != 'none'
+                or product.company_id and product.company_id != self.env.company
+                or not location or not location.active or location.usage != 'internal'
+                or location.company_id != self.env.company or ident['company_id'] != self.env.company.id
+                or product.uom_id.id != ident['inventory_uom_id']):
+            raise UserError(_('The product or stock location changed. Download a fresh template.'))
+        quants = self.env['stock.quant'].search([
+            ('product_id', '=', product.id), ('location_id', '=', location.id),
+            ('company_id', '=', self.env.company.id), ('lot_id', '=', False),
+            ('package_id', '=', False), ('owner_id', '=', False)])
+        if len(quants) > 1:
+            raise UserError(_('Multiple matching inventory lines exist. Download a fresh template.'))
+        if quants:
+            check_quant(quants)
+        return quants, product
 
     @api.model
     def _read_upload(self, data):
@@ -240,13 +301,15 @@ class InventoryCountTemplate(models.Model):
             if '_InventoryMetadata' not in book or 'Counts' not in book:
                 raise UserError(_('The counting template metadata or Counts sheet is missing.'))
             meta = book['_InventoryMetadata']
-            if meta['B1'].value != 1 or not isinstance(meta['B2'].value, str):
+            if meta['B1'].value not in (1, 2) or not isinstance(meta['B2'].value, str):
                 raise UserError(_('This counting template version is not supported.'))
             template = self.search([('token', '=', meta['B2'].value), ('company_id', '=', self.env.company.id)], limit=1)
             if not template:
                 raise UserError(_('This template does not belong to the current company or database. Download a fresh sheet.'))
             template.check_access('read')
             snapshot = template.snapshot
+            if snapshot['version'] != meta['B1'].value:
+                raise UserError(_('The workbook version was changed.'))
             max_slots = snapshot['max_slots']
             expected_headers = template._headers(max_slots)
             sheet = book['Counts']
@@ -301,12 +364,13 @@ class InventoryCountTemplate(models.Model):
                 except UserError as error:
                     raise UserError(_('Row %(row)s: %(error)s', row=excel_row, error=str(error))) from error
                 lines.append({
-                    'stock_line_id': quant.id, 'quant_id': quant.id, 'source_row': excel_row,
+                    'stock_line_id': quant.id or 0, 'quant_id': quant.id or False, 'source_row': excel_row,
+                    'snapshot_row_id': str(quant_id), 'is_new': not bool(quant),
                     'product_name': row['labels'][1], 'location_name': row['labels'][2],
                     'lot_name': row['labels'][3], 'package_name': row['labels'][4], 'owner_name': row['labels'][5],
                     'unit_name': row['labels'][6], 'counts': counts,
-                    'old_count': quant.inventory_quantity, 'old_count_set': quant.inventory_quantity_set,
-                    'on_hand': quant.quantity, 'new_count': total,
+                    'old_count': quant.inventory_quantity if quant else 0, 'old_count_set': quant.inventory_quantity_set if quant else False,
+                    'on_hand': quant.quantity if quant else 0, 'new_count': total,
                     'count_details': '\n'.join('%s × %s = %s %s' % (
                         format(entry['quantity'], '.12g'), entry['label'].replace('\n', ' '),
                         format(entry['quantity'] * entry['factor'], '.12g'), row['labels'][6]) for entry in counts),

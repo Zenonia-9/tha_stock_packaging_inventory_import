@@ -1,14 +1,17 @@
 # Physical Inventory Counts by Packaging
 
-Odoo 19 addon for importing physical counts into **existing** stock quant lines.
-It does not create quants, apply inventory adjustments, change on-hand quantity,
-or post valuation entries.
+Odoo 19 addon for importing packaging counts into existing or missing Physical Inventory lines.
+It creates missing quants only on confirmation, without applying inventory adjustments,
+changing on-hand quantity, or posting valuation entries.
 
 ## Workflow
 
 1. Select the correct company. Open Inventory → Operations → Physical Inventory.
-2. Save any newly added lines. Select the lines to count and click
-   **Download Packaging Count Sheet**.
+2. Click **Download Packaging Count Sheet**. Selected saved lines export only those lines.
+   With no selection, choose an exact Stock Location, or leave it blank for all active
+   internal locations in the current company. Every active stock-managed product
+   available to that company is included at each location, including products with no stock history.
+   Products requiring lot/serial tracking need an existing inventory line with that identity.
 3. Enter numbers in the yellow count cells. Product, location, inventory unit,
    and count fields come first; lot/serial, stock package, and owner details
    follow the count fields. Active product packagings are ordered by conversion
@@ -35,14 +38,16 @@ on the server and scoped to the current company/database. Hidden workbook IDs
 are validated against that snapshot. Counted packaging membership and conversion
 factors are rechecked on upload and confirmation. Unit precision changes, stale
 stock identities and counts/stock changed after preview block confirmation.
-New products first need their normal Physical Inventory lines before export.
+Missing untracked products receive template rows without creating inventory lines.
+Preview shows which lines will be created. A line appearing after preview requires
+a fresh preview. Existing version-1 workbooks remain supported.
 Packaging reference-unit errors identify the product (including its internal
 reference), packaging and inventory unit. Downloads list all affected products
 and packagings once, even when a product has multiple inventory lines.
 Different lots, serials, locations, stock packages and owners retain separate rows.
 Serial-number totals must be zero or one; tracked counts require an existing lot.
 
-Counts must be finite nonnegative numbers. Text, formulas, duplicate stock-line
+Counts must be finite nonnegative numbers. Text, formulas, duplicate template-row
 IDs, modified identifying labels, unexpected columns and unused-slot counts are
 rejected. Blank rows/products are never reset to zero. Omitted rows remain untouched.
 
@@ -58,7 +63,7 @@ new count, responsible user and confirmation time.
 ## Dependencies and checks
 
 - `stock`; Python `openpyxl` and `xlsxwriter`.
-- Maximum 20,000 selected stock lines and 10 MB uploaded `.xlsx` files.
+- Maximum 20,000 exported rows and 10 MB uploaded `.xlsx` files.
 - Run Odoo tests with `--test-tags /tha_stock_packaging_inventory_import`.
 - Tests run inside rollback-managed Odoo transactions; test records are not
   intended for normal inventory use.

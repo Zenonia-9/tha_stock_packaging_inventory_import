@@ -1,5 +1,27 @@
 # THA validation
 
+## Missing inventory lines: 19.0.1.1.0 (2026-11-05)
+
+- Python AST, XML parsing, manifest data-file checks and Git whitespace checks passed.
+- THA upgrade and full module suite passed: 0 failed, 0 errors of 22 tests
+  (project server log, 2026-11-05 08:21:54 UTC; 89.96 seconds).
+- Coverage includes 950 products, missing-line zero counts and repeat imports,
+  a quant appearing after preview, exact/all-location scope, tracked-product exclusion,
+  row limits, wizard actions, legacy version-1 workbooks, tampering, company access,
+  conversions and stale counts. Fixtures are rolled back by Odoo's test framework.
+- The initial run exposed existing THA products with invalid packaging conversions;
+  location tests now explicitly isolate their product fixtures. Real exports still
+  reject invalid conversions with product-specific errors.
+- Corrected an older protection assertion: formatRows/formatColumns false in OOXML
+  means formatting is allowed, matching the existing workbook behavior.
+- Final THA upgrade exited 0, Odoo restarted, and server logs confirm HTTP service.
+- Authenticated HTTP checks verified installed version 19.0.1.1.0, empty/selected
+  download actions and the download wizard view after restart.
+- Visual browser verification could not complete because browser navigation and
+  focus commands repeatedly timed out. Both wizard layouts still need visual review.
+- No production deployment or historical inventory adjustment was performed.
+
+
 ## Count sheet layout and protection: 19.0.1.0.5 (2026-10-21)
 
 - Moved Lot / Serial, Stock Package, and Owner after the loose and packaging

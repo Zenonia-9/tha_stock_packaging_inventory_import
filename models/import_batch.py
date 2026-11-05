@@ -4,7 +4,7 @@ import math
 from odoo import _, api, fields, models, Command
 from odoo.exceptions import UserError
 
-from .common import internal, require_internal, require_manager
+from .common import check_quant, internal, require_internal, require_manager
 
 
 class InventoryCountImport(models.Model):
@@ -62,17 +62,24 @@ class InventoryCountImport(models.Model):
             raise UserError(_('This batch has already updated its counts.'))
         if self.company_id != self.env.company:
             raise UserError(_('Switch to the company used by this batch before confirming.'))
+        snapshot_rows = self.template_id.snapshot['rows']
+        products = self.env['product.product'].browse(sorted({
+            snapshot_rows[line.snapshot_row_id or str(line.stock_line_id)]['identity']['product_id']
+            for line in self.line_ids}))
+        products.check_access('read')
+        products.lock_for_update(allow_referencing=True)
+        products.invalidate_recordset()
         quants = self.line_ids.mapped('quant_id').exists()
-        if len(quants) != len(self.line_ids):
+        if len(quants) != len(self.line_ids.filtered(lambda line: not line.is_new)):
             raise UserError(_('An inventory line was deleted or is duplicated. Upload a fresh template.'))
         quants.check_access('write')
         # ORM locks prevent two imports or an ordinary count edit from racing.
         quants.lock_for_update(allow_referencing=True)
-        templates = quants.product_id.product_tmpl_id
+        templates = products.product_tmpl_id
         templates.lock_for_update(allow_referencing=True)
         quants.product_id.invalidate_recordset()
         templates.invalidate_recordset()
-        units = quants.product_id.uom_id | quants.product_id.uom_ids
+        units = products.uom_id | products.uom_ids
         ancestors = units
         while units.relative_uom_id - ancestors:
             units = units.relative_uom_id - ancestors
@@ -84,19 +91,37 @@ class InventoryCountImport(models.Model):
         updates = []
         snapshot_rows = self.template_id.snapshot['rows']
         for line in self.line_ids:
-            row = snapshot_rows.get(str(line.stock_line_id))
+            row = snapshot_rows.get(line.snapshot_row_id or str(line.stock_line_id))
             if not row:
                 raise UserError(_('The template no longer contains this inventory line.'))
             quant, total = self.template_id._check_live(row, line.counts)
-            if (quant.inventory_quantity_set != line.old_count_set
+            if line.is_new and quant:
+                raise UserError(_('An inventory line appeared after preview. Upload again to review it.'))
+            if not line.is_new and quant != line.quant_id:
+                raise UserError(_('The inventory line changed after preview. Upload again.'))
+            if quant and (quant.inventory_quantity_set != line.old_count_set
                     or not math.isclose(quant.inventory_quantity, line.old_count, rel_tol=0, abs_tol=1e-12)
                     or not math.isclose(quant.quantity, line.on_hand, rel_tol=0, abs_tol=1e-12)):
                 raise UserError(_('An inventory count or on-hand quantity changed after the preview. Upload again to review the current values.'))
             if not math.isclose(total, line.new_count, rel_tol=0, abs_tol=1e-12):
                 raise UserError(_('The converted total changed after preview. Download a fresh template.'))
-            updates.append((quant, total))
+            updates.append((line, row, quant, total))
         # Validate every row before any write. The request is one database transaction.
-        for quant, total in updates:
+        for line, row, quant, total in updates:
+            if not quant:
+                ident = row['identity']
+                quant = self.env['stock.quant'].with_context(inventory_mode=True, import_file=True).create({
+                    'product_id': ident['product_id'], 'location_id': ident['location_id'],
+                    'inventory_quantity': total,
+                })
+                expected = dict(ident, quant_id=quant.id)
+                check_quant(quant, expected)
+                resolved, _product = self.template_id._resolve_row(row)
+                if resolved != quant:
+                    raise UserError(_('The inventory line changed during confirmation. Upload again.'))
+                if quant.quantity or quant.inventory_quantity != total:
+                    raise UserError(_('The new inventory line changed during confirmation. Upload again.'))
+                internal(line).write({'quant_id': quant.id, 'stock_line_id': quant.id})
             quant.with_context(inventory_mode=True).write({
                 'inventory_quantity': total, 'inventory_quantity_set': True,
             })
@@ -127,6 +152,8 @@ class InventoryCountImportLine(models.Model):
     company_id = fields.Many2one(related='batch_id.company_id', store=True)
     quant_id = fields.Many2one('stock.quant', ondelete='set null', readonly=True)
     stock_line_id = fields.Integer(readonly=True)
+    snapshot_row_id = fields.Char(readonly=True)
+    is_new = fields.Boolean(string='New Inventory Line', readonly=True)
     source_row = fields.Integer(readonly=True)
     product_name = fields.Char(readonly=True)
     location_name = fields.Char(readonly=True)

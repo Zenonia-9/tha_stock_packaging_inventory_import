@@ -42,12 +42,13 @@
                             <field name="imported_at" invisible="state != 'done'"/>
                         </group>
                     </group>
-                    <p invisible="state != 'preview'">Review the quantities below. Confirmation replaces Counted Quantity on these existing inventory lines. Blank source rows were skipped.</p>
+                    <p invisible="state != 'preview'">Review the quantities below. Confirmation replaces Counted Quantity on existing or newly created inventory lines. Blank source rows were skipped.</p>
                     <p invisible="state != 'done'">Counted quantities have been updated. Open View Inventory Lines and use the normal Apply action when ready.</p>
                     <field name="line_ids">
                         <list create="0" edit="0" delete="0">
                             <field name="source_row"/>
                             <field name="stock_line_id" optional="hide"/>
+                            <field name="is_new"/>
                             <field name="product_name"/>
                             <field name="location_name"/>
                             <field name="lot_name" optional="show"/>
@@ -63,7 +64,8 @@
                         </list>
                         <form create="0" edit="0" delete="0">
                             <group>
-                                <field name="product_name"/>
+                                <field name="is_new"/>
+                            <field name="product_name"/>
                                 <field name="location_name"/>
                                 <field name="lot_name"/>
                                 <field name="package_name"/>

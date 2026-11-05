@@ -9,9 +9,13 @@ class StockQuant(models.Model):
 
     def tha_action_download_packaging_counts(self):
         require_manager(self.env)
-        if not self or any(not quant.id for quant in self):
-            raise UserError(_('Save and select existing Physical Inventory lines before downloading a count sheet.'))
-        return self.env['tha.inventory.count.template']._export_quants(self).download_action()
+        if any(not quant.id for quant in self):
+            raise UserError(_('Save inventory lines before downloading a count sheet.'))
+        return {
+            'type': 'ir.actions.act_window', 'name': _('Download Packaging Count Sheet'),
+            'res_model': 'tha.inventory.count.download', 'view_mode': 'form', 'target': 'new',
+            'context': {'default_quant_ids': [(6, 0, self.ids)]},
+        }
 
     def tha_action_upload_packaging_counts(self):
         require_manager(self.env)
