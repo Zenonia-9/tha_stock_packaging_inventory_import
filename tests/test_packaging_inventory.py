@@ -418,3 +418,15 @@ class TestPackagingInventory(TransactionCase):
         new_rows = [row['identity'] for row in all_locations.snapshot['rows'].values()
                     if row['identity']['product_id'] == product.id]
         self.assertEqual({row['location_id'] for row in new_rows}, {self.location.id, other.id})
+
+    def test_download_multiple_location_pills(self):
+        from unittest.mock import patch
+        other = self.location.copy({'name': 'Multi location'})
+        locations = self.location | other
+        wizard = self.env['tha.inventory.count.download'].create({
+            'location_ids': [Command.set(locations.ids)]})
+        model = type(self.templates)
+        with patch.object(model, '_export_locations', autospec=True) as mocked:
+            mocked.return_value = self._template()
+            self.assertEqual(wizard.action_download()['type'], 'ir.actions.act_url')
+            self.assertEqual(mocked.call_args.args[1], locations)

@@ -12,7 +12,7 @@ class StockQuant(models.Model):
         if any(not quant.id for quant in self):
             raise UserError(_('Save inventory lines before downloading a count sheet.'))
         return {
-            'type': 'ir.actions.act_window', 'name': _('Download Packaging Count Sheet'),
+            'type': 'ir.actions.act_window', 'name': _('Download Counts'),
             'res_model': 'tha.inventory.count.download', 'view_mode': 'form', 'target': 'new',
             'context': {'default_quant_ids': [(6, 0, self.ids)]},
         }
@@ -20,7 +20,7 @@ class StockQuant(models.Model):
     def tha_action_upload_packaging_counts(self):
         require_manager(self.env)
         return {
-            'type': 'ir.actions.act_window', 'name': _('Upload Packaging Counts'),
+            'type': 'ir.actions.act_window', 'name': _('Upload Counts'),
             'res_model': 'tha.inventory.count.upload', 'view_mode': 'form', 'target': 'new',
             'context': {'default_company_id': self.env.company.id},
         }

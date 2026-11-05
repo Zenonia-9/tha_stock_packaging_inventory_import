@@ -7,8 +7,8 @@ changing on-hand quantity, or posting valuation entries.
 ## Workflow
 
 1. Select the correct company. Open Inventory → Operations → Physical Inventory.
-2. Click **Download Packaging Count Sheet**. Selected saved lines export only those lines.
-   With no selection, choose an exact Stock Location, or leave it blank for all active
+2. Click **Download Counts**. Selected saved lines export only those lines.
+   With no selection, choose one or more Locations using the pills, or leave them blank for all active
    internal locations in the current company. Every active stock-managed product
    available to that company is included at each location, including products with no stock history.
    Products requiring lot/serial tracking need an existing inventory line with that identity.
@@ -23,7 +23,7 @@ changing on-hand quantity, or posting valuation entries.
    verified in this run.
 4. Leave every count blank to skip a line. On a counted line, blank count cells
    mean zero. Enter an explicit zero to record zero stock.
-5. Click **Upload Packaging Counts**, choose the file, and **Preview Counts**.
+5. Click **Upload Counts**, choose the file, and **Preview Counts**.
 6. Review old/new counts and conversions. Click **Update Counted Quantities**.
 7. Click **View Inventory Lines**. Apply using Odoo's normal **Apply** workflow.
 

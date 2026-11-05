@@ -3,15 +3,15 @@
         <field name="name">tha.inventory.count.download.form</field>
         <field name="model">tha.inventory.count.download</field>
         <field name="arch" type="xml">
-            <form string="Download Packaging Count Sheet">
+            <form string="Download Counts">
                 <group>
                     <field name="company_id" groups="base.group_multi_company"/>
                     <field name="quant_ids" invisible="1"/>
                     <field name="selected_count" invisible="not selected_count"/>
-                    <field name="location_id" invisible="selected_count" options="{'no_create': True}"/>
+                    <field name="location_ids" widget="many2many_tags" invisible="selected_count" options="{'no_create': True, 'no_open': True}"/>
                 </group>
-                <p invisible="selected_count">Leave Stock Location blank to include every active internal location in this company. Missing products are included at each location.</p>
-                <p>Products requiring lot or serial numbers are included only through existing inventory lines. Add missing lines in Odoo with their lot or serial number first.</p>
+                <p invisible="selected_count">No locations selected = all internal locations.</p>
+                <p>Lot/serial products need existing inventory lines.</p>
                 <footer>
                     <button name="action_download" type="object" string="Download" class="btn-primary"/>
                     <button string="Cancel" special="cancel"/>

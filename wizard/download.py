@@ -11,7 +11,7 @@ class InventoryCountDownload(models.TransientModel):
     company_id = fields.Many2one('res.company', default=lambda self: self.env.company, readonly=True)
     quant_ids = fields.Many2many('stock.quant', readonly=True)
     selected_count = fields.Integer(compute='_compute_selected_count')
-    location_id = fields.Many2one('stock.location', string='Stock Location',
+    location_ids = fields.Many2many('stock.location', string='Locations',
                                 domain="[('usage', '=', 'internal'), ('active', '=', True), ('company_id', '=', company_id)]")
 
     @api.depends('quant_ids')
@@ -26,5 +26,5 @@ class InventoryCountDownload(models.TransientModel):
             raise UserError(_('Switch back to the company used by this download.'))
         templates = self.env['tha.inventory.count.template']
         template = (templates._export_quants(self.quant_ids) if self.quant_ids
-                    else templates._export_locations(self.location_id))
+                    else templates._export_locations(self.location_ids))
         return template.download_action()

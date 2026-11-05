@@ -6,9 +6,9 @@
         <field name="arch" type="xml">
             <xpath expr="//list/header" position="inside">
                 <button name="tha_action_download_packaging_counts" type="object"
-                        string="Download Packaging Count Sheet" display="always" groups="stock.group_stock_manager"/>
+                        string="Download Counts" display="always" groups="stock.group_stock_manager"/>
                 <button name="tha_action_upload_packaging_counts" type="object"
-                        string="Upload Packaging Counts" display="always" groups="stock.group_stock_manager"/>
+                        string="Upload Counts" display="always" groups="stock.group_stock_manager"/>
             </xpath>
         </field>
     </record>

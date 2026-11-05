@@ -1,5 +1,26 @@
 # THA validation
 
+## Compact actions and location pills: 19.0.1.1.1 (2026-11-05)
+
+- Shortened Physical Inventory buttons to Download Counts and Upload Counts.
+- Replaced the single location selector with Locations (many2many_tags).
+  Empty selection retains all-location behavior; selected inventory lines retain precedence.
+- Python/XML/manifest and whitespace checks passed. THA upgrade passed;
+  0 failed, 0 errors of 23 module tests (08:37:07 UTC). Odoo restarted afterward.
+- Post-repair exports passed: 102 rows for two selected locations and 807 rows
+  for all Shop Sphere internal locations. Verification templates were rolled back.
+  The live wizard view includes location_ids with many2many_tags, and installed
+  version is 19.0.1.1.1.
+- Browser navigation timed out again; visual verification remains pending.
+- Separately repaired local THA Shop Sphere packaging links through ORM:
+  6 products, 12 links, 11 inventory-unit-specific packaging records, plus
+  reactivation of the shared Test inventory unit. Shared Units-based packaging
+  and other companies' product links were left unchanged.
+- The repair asserted unchanged on-hand/count values and stock-move count.
+  Audit: outputs/repair_shop_sphere_packaging_20261105.log in the project root.
+  This is a local data repair, not a module migration or production deployment.
+
+
 ## Missing inventory lines: 19.0.1.1.0 (2026-11-05)
 
 - Python AST, XML parsing, manifest data-file checks and Git whitespace checks passed.
