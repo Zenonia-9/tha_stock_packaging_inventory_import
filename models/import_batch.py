@@ -1,5 +1,10 @@
 import base64
 import math
+import uuid
+from collections import defaultdict
+from datetime import datetime, time, timedelta
+
+import pytz
 
 from odoo import _, api, fields, models, Command
 from odoo.exceptions import UserError
@@ -15,7 +20,18 @@ class InventoryCountImport(models.Model):
     name = fields.Char(required=True, readonly=True)
     company_id = fields.Many2one('res.company', required=True, readonly=True)
     template_id = fields.Many2one('tha.inventory.count.template', required=True, readonly=True, ondelete='restrict')
-    state = fields.Selection([('preview', 'Preview'), ('done', 'Counts Updated')], default='preview', required=True, readonly=True)
+    state = fields.Selection(
+        [('preview', 'Preview'), ('done', 'Counts Updated'), ('applied', 'Historical Count Applied')],
+        default='preview', required=True, readonly=True,
+    )
+    count_mode = fields.Selection(
+        [('current', 'Current Count'), ('historical', 'Historical Count')],
+        default='current', required=True, readonly=True,
+    )
+    count_date = fields.Date(readonly=True)
+    cutoff = fields.Datetime(readonly=True, help='Exclusive UTC boundary after the count date.')
+    cutoff_timezone = fields.Char(string='Company Timezone', readonly=True)
+    move_ids = fields.Many2many('stock.move', string='Adjustment Moves', readonly=True)
     file_data = fields.Binary(attachment=True, readonly=True)
     filename = fields.Char(readonly=True)
     line_ids = fields.One2many('tha.inventory.count.import.line', 'batch_id', readonly=True)
@@ -42,10 +58,33 @@ class InventoryCountImport(models.Model):
         return super().unlink()
 
     @api.model
-    def _preview_upload(self, data, filename):
+    def _preview_upload(self, data, filename, count_mode="current", count_date=None):
         require_manager(self.env)
+        if count_mode not in ("current", "historical"):
+            raise UserError(_("Choose a valid count mode."))
         template, lines = self.env['tha.inventory.count.template']._read_upload(data)
+        historical = {}
+        if count_mode == 'historical':
+            company_tz = self.env.company.partner_id.tz or 'UTC'
+            timezone = pytz.timezone(company_tz)
+            count_date = fields.Date.to_date(count_date)
+            if not count_date or count_date >= datetime.now(timezone).date():
+                raise UserError(_('Choose a count date before today in the company timezone.'))
+            try:
+                midnight = timezone.localize(
+                    datetime.combine(count_date + timedelta(days=1), time.min), is_dst=None,
+                )
+            except (pytz.InvalidTimeError, OverflowError) as error:
+                raise UserError(_('The end of this count date is ambiguous in the company timezone.')) from error
+            cutoff = midnight.astimezone(pytz.UTC).replace(tzinfo=None)
+            identities = [template.snapshot['rows'][line['snapshot_row_id']]['identity'] for line in lines]
+            balances = self._historical_balances(identities, cutoff)
+            for line, identity in zip(lines, identities):
+                line['cutoff_on_hand'] = balances[self._stock_key(identity)]
+            historical.update(count_mode=count_mode, count_date=count_date,
+                              cutoff=cutoff, cutoff_timezone=company_tz)
         return internal(self).create({
+            **historical,
             'name': _('Packaging count import — %s', fields.Datetime.now()),
             'company_id': self.env.company.id, 'template_id': template.id,
             'filename': filename or 'Packaging Counts.xlsx', 'file_data': base64.b64encode(data),
@@ -54,12 +93,25 @@ class InventoryCountImport(models.Model):
 
     def action_confirm(self):
         self.ensure_one()
+        if self.count_mode == 'historical':
+            raise UserError(_('Apply historical counts from their batch.'))
+        return self._apply_reviewed_counts(historical=False)
+
+    def action_apply_historical(self):
+        self.ensure_one()
+        if self.count_mode != 'historical':
+            raise UserError(_('This batch is a current count.'))
+        # A failure during native stock processing must roll back the entire batch.
+        with self.env.cr.savepoint():
+            return self._apply_reviewed_counts(historical=True)
+
+    def _apply_reviewed_counts(self, historical):
         require_manager(self.env)
         self.check_access('write')
         self.lock_for_update()
         self.invalidate_recordset(['state'])
         if self.state != 'preview':
-            raise UserError(_('This batch has already updated its counts.'))
+            raise UserError(_('This batch has already been confirmed or applied.'))
         if self.company_id != self.env.company:
             raise UserError(_('Switch to the company used by this batch before confirming.'))
         snapshot_rows = self.template_id.snapshot['rows']
@@ -106,6 +158,13 @@ class InventoryCountImport(models.Model):
             if not math.isclose(total, line.new_count, rel_tol=0, abs_tol=1e-12):
                 raise UserError(_('The converted total changed after preview. Download a fresh template.'))
             updates.append((line, row, quant, total))
+        if historical:
+            return self._apply_historical_updates(updates)
+        self._stage_counts(updates)
+        internal(self).write({'state': 'done', 'imported_by': self.env.user.id, 'imported_at': fields.Datetime.now()})
+        return self.open_action()
+
+    def _stage_counts(self, updates):
         # Validate every row before any write. The request is one database transaction.
         for line, row, quant, total in updates:
             if not quant:
@@ -125,8 +184,134 @@ class InventoryCountImport(models.Model):
             quant.with_context(inventory_mode=True).write({
                 'inventory_quantity': total, 'inventory_quantity_set': True,
             })
-        internal(self).write({'state': 'done', 'imported_by': self.env.user.id, 'imported_at': fields.Datetime.now()})
+
+    @api.model
+    def _stock_key(self, identity):
+        return tuple(identity[key] for key in ('product_id', 'location_id', 'lot_id', 'package_id', 'owner_id'))
+
+    @api.model
+    def _historical_balances(self, identities, cutoff):
+        balances = defaultdict(float)
+        keys = {self._stock_key(identity) for identity in identities}
+        products, locations = map(set, zip(*(key[:2] for key in keys)))
+        domain = [
+            ('state', '=', 'done'), ('company_id', '=', self.env.company.id),
+            ('product_id', 'in', sorted(products)), ('move_id.date', '<', cutoff),
+        ]
+        # A repack can change the quant key even if the physical location stays the same.
+        for location, package, sign in (
+            ('location_id', 'package_id', -1), ('location_dest_id', 'result_package_id', 1),
+        ):
+            rows = self.env['stock.move.line']._read_group(
+                domain + [(location, 'in', sorted(locations))],
+                ['product_id', location, 'lot_id', package, 'owner_id'], ['quantity_product_uom:sum'],
+            )
+            for product, place, lot, pack, owner, quantity in rows:
+                key = (product.id, place.id, lot.id or 0, pack.id or 0, owner.id or 0)
+                if key in keys:
+                    balances[key] += sign * quantity
+        return balances
+
+    def _check_historical_valuation(self, updates, effective_date):
+        company = self.company_id
+        if (company.partner_id.tz or 'UTC') != self.cutoff_timezone:
+            raise UserError(_('The company timezone changed. Upload again to review the cutoff.'))
+        if any(company[field] and self.count_date <= company[field] for field in
+               ('fiscalyear_lock_date', 'hard_lock_date') if field in company._fields):
+            raise UserError(_('The count date is in a closed accounting period.'))
+        products_checked = set()
+        for line, row, quant, target in updates:
+            product = self.env['product.product'].browse(row['identity']['product_id']).with_company(company)
+            if 'valuation' not in product._fields:
+                continue
+            product = product.sudo()
+            location = self.env['stock.location'].browse(row['identity']['location_id'])
+            adjustment_location = product.property_stock_inventory
+            if product.valuation == 'real_time' and (
+                location.valuation_account_id or adjustment_location.valuation_account_id
+            ):
+                raise UserError(_('Historical apply is unavailable for %s because the adjustment can post accounting entries before backdating.', product.display_name))
+            if product in products_checked:
+                continue
+            products_checked.add(product)
+            if product.cost_method == 'standard' and math.isclose(
+                product.standard_price, product._get_standard_price_at_date(effective_date),
+                rel_tol=1e-9, abs_tol=1e-9,
+            ):
+                continue
+            if product.cost_method == 'average' and not product.lot_valuated:
+                historical_cost, historical_value = product._run_avco(at_date=effective_date)
+                if historical_value > 0 and math.isclose(
+                    historical_cost, product.standard_price, rel_tol=1e-9, abs_tol=1e-9,
+                ):
+                    later_receipts = self.env['stock.move'].sudo().search([
+                        ('company_id', '=', company.id), ('product_id', '=', product.id),
+                        ('state', '=', 'done'), ('date', '>=', self.cutoff),
+                        '|', ('is_in', '=', True), ('is_dropship', '=', True),
+                    ])
+                    if all(math.isclose(move.value, historical_cost * move._get_valued_qty(),
+                                        rel_tol=1e-9, abs_tol=1e-6) for move in later_receipts):
+                        continue
+            raise UserError(_('Historical apply cannot safely preserve the stock cost of %s. The preview is available for review.', product.display_name))
+
+    def _apply_historical_updates(self, updates):
+        effective_date = self.cutoff - timedelta(seconds=1)
+        balances = self._historical_balances([row['identity'] for _, row, _, _ in updates], self.cutoff)
+        staged = []
+        for line, row, quant, count in updates:
+            if quant.inventory_quantity_set:
+                raise UserError(_('Row %s already has a pending physical count.', line.source_row))
+            balance = balances[self._stock_key(row['identity'])]
+            product = self.env['product.product'].browse(row['identity']['product_id'])
+            uom = product.uom_id
+            if not math.isclose(balance, line.cutoff_on_hand, rel_tol=0, abs_tol=1e-9):
+                raise UserError(_('The historical on-hand changed for row %s. Upload again to refresh the preview.', line.source_row))
+            if uom.compare(count, balance):
+                projected = line.on_hand + count - balance
+                if uom.compare(projected, 0) < 0 or (product.tracking == 'serial' and uom.compare(projected, 1) > 0):
+                    raise UserError(_('Row %s would produce an invalid current on-hand quantity.', line.source_row))
+                staged.append((line, row, quant, projected))
+        self._check_historical_valuation(staged, effective_date)
+        moves = self.env['stock.move']
+        if staged:
+            # Staging and native apply run in the same transaction, with the reviewed delta
+            # encoded as a current target. No pending count is exposed to other sessions.
+            self._stage_counts(staged)
+            quants = self.env['stock.quant'].concat(*(line.quant_id for line, _, _, _ in staged))
+            reference = _('Historical count %(batch)s (%(token)s)', batch=self.id, token=uuid.uuid4().hex)
+            result = quants.with_context(inventory_name=reference).action_apply_inventory(effective_date)
+            if result:
+                raise UserError(_('The stock adjustment has a conflict. Upload again to review current quantities.'))
+            moves = moves.search([
+                ('inventory_name', '=', reference), ('company_id', '=', self.company_id.id),
+                ('state', '=', 'done'), ('is_inventory', '=', True),
+            ])
+            if (len(moves) != len(staged) or any(move.date != effective_date or not move.move_line_ids
+                    or any(line.date != effective_date for line in move.move_line_ids) for move in moves)):
+                raise UserError(_('Odoo did not post every adjustment at the reviewed date. The batch was rolled back.'))
+            for move in moves.sudo():
+                if 'is_valued' in move._fields and move.is_valued and move.is_in:
+                    historical_value = move._get_value(at_date=effective_date)
+                    if self.company_id.currency_id.compare_amounts(move.value, historical_value):
+                        raise UserError(_('Odoo valued an incoming adjustment differently at the cutoff. The batch was rolled back.'))
+            if any(line.quant_id.product_uom_id.compare(line.quant_id.quantity, target)
+                   for line, _, _, target in staged):
+                raise UserError(_('Odoo did not reach the projected on-hand for every row. The batch was rolled back.'))
+        internal(self).write({
+            'state': 'applied', 'imported_by': self.env.user.id,
+            'imported_at': fields.Datetime.now(), 'move_ids': [Command.set(moves.ids)],
+        })
         return self.open_action()
+
+    def action_view_adjustments(self):
+        self.ensure_one()
+        require_manager(self.env)
+        self.check_access('read')
+        return {
+            'name': _('Historical Adjustment Moves'), 'type': 'ir.actions.act_window',
+            'res_model': 'stock.move.line', 'view_mode': 'list,form',
+            'domain': [('move_id', 'in', self.move_ids.ids)],
+        }
 
     def open_action(self):
         self.ensure_one()
@@ -166,8 +351,18 @@ class InventoryCountImportLine(models.Model):
     old_count = fields.Float(string='Previous Count', digits='Product Unit', readonly=True)
     old_count_set = fields.Boolean(string='Previously Counted', readonly=True)
     on_hand = fields.Float(digits='Product Unit', readonly=True)
+    cutoff_on_hand = fields.Float(string='On Hand at Cutoff', digits='Product Unit', readonly=True)
+    historical_adjustment = fields.Float(digits='Product Unit', compute='_compute_historical_quantities')
+    projected_on_hand = fields.Float(string='Projected Current On Hand', digits='Product Unit',
+                                     compute='_compute_historical_quantities')
     new_count = fields.Float(string='New Count', digits='Product Unit', readonly=True)
     difference = fields.Float(string='Difference from On Hand', digits='Product Unit', compute='_compute_difference')
+
+    @api.depends('new_count', 'on_hand', 'cutoff_on_hand')
+    def _compute_historical_quantities(self):
+        for line in self:
+            line.historical_adjustment = line.new_count - line.cutoff_on_hand
+            line.projected_on_hand = line.on_hand + line.historical_adjustment
 
     @api.depends('new_count', 'on_hand')
     def _compute_difference(self):

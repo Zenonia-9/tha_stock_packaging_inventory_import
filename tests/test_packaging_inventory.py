@@ -1,5 +1,6 @@
 import base64
 import io
+from datetime import datetime, timedelta
 
 import openpyxl
 
@@ -57,6 +58,135 @@ class TestPackagingInventory(TransactionCase):
 
     def _preview(self, template, edits=None, mutate=None):
         return self.batches._preview_upload(self._edit_file(template, edits, mutate), 'Counts.xlsx')
+
+    def _done_count_move(self, product, source, destination, quantity, date):
+        move = self.env['stock.move'].create({
+            'product_id': product.id, 'product_uom_qty': quantity,
+            'location_id': source.id, 'location_dest_id': destination.id, 'picked': True,
+            'move_line_ids': [Command.create({
+                'product_id': product.id, 'product_uom_id': product.uom_id.id,
+                'location_id': source.id, 'location_dest_id': destination.id, 'quantity': quantity,
+            })],
+        })
+        move._action_done()
+        move.date = date
+        return move
+
+    def _historical_fixture(self, cost_method='standard'):
+        self.env.company.partner_id.tz = 'Asia/Yangon'
+        product = self.env['product.product'].create({
+            'name': 'Historical Albumin', 'is_storable': True, 'uom_id': self.unit.id,
+            'standard_price': 276,
+        })
+        if 'cost_method' in product._fields:
+            product.categ_id = self.env['product.category'].create({
+                'name': 'Historical count test costs', 'property_cost_method': cost_method,
+            })
+        supplier = self.env.ref('stock.stock_location_suppliers')
+        receipt = self._done_count_move(product, supplier, self.location, 1500, datetime(2024, 10, 31, 17, 29, 59))
+        later = self._done_count_move(product, supplier, self.location, 600, datetime(2024, 10, 31, 17, 30))
+        quant = self.env['stock.quant'].search([
+            ('product_id', '=', product.id), ('location_id', '=', self.location.id),
+        ])
+        return quant, receipt, later
+
+    def _historical_preview(self, quant, count):
+        data = self._edit_file(self._template(quant | self.quants), {quant.id: {5: count}})
+        return self.batches._preview_upload(data, 'Counts.xlsx', 'historical', '2024-10-31')
+
+    def test_historical_albumin_preview_apply_and_audit(self):
+        quant, receipt, later = self._historical_fixture()
+        move_count = self.env['stock.move'].search_count([])
+        batch = self._historical_preview(quant, 1200)
+        line = batch.line_ids.ensure_one()
+        self.assertEqual(batch.cutoff_timezone, 'Asia/Yangon')
+        self.assertEqual(batch.cutoff, datetime(2024, 10, 31, 17, 30))
+        self.assertEqual((line.cutoff_on_hand, line.new_count, line.historical_adjustment,
+                          line.on_hand, line.projected_on_hand), (1500, 1200, -300, 2100, 1800))
+        self.assertFalse(quant.inventory_quantity_set)
+        self.assertEqual(self.env['stock.move'].search_count([]), move_count)
+        with self.assertRaises(UserError):
+            batch.action_confirm()
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 1800)
+        self.assertFalse(quant.inventory_quantity_set)
+        self.assertEqual(batch.state, 'applied')
+        move = batch.move_ids.ensure_one()
+        self.assertEqual(move.quantity, 300)
+        self.assertEqual(move.location_id, self.location)
+        self.assertEqual(move.date, batch.cutoff - timedelta(seconds=1))
+        self.assertEqual(move.move_line_ids.date, move.date)
+        self.assertEqual(later.date, batch.cutoff)
+        if 'report.bi_inventory_valuation_reports.sales_daybook_template' in self.env:
+            report = self.env['report.bi_inventory_valuation_reports.sales_daybook_template'].with_context(tz='Asia/Yangon')
+            data = {
+                'start_date': '2024-10-01', 'end_date': batch.count_date,
+                'location_id': self.location, 'company_id': self.env.company.id,
+                'filter_by': 'product', 'product_ids': quant.product_id,
+            }
+            closing = report._get_lines(data)
+            self.assertEqual(len(closing), 1)
+            self.assertEqual((closing[0]['incoming'], closing[0]['outgoing'], closing[0]['net_on_hand']),
+                             (1500, -300, 1200))
+        with self.assertRaises(UserError):
+            batch.action_apply_historical()
+
+    def test_historical_average_cost_and_fifo_guard(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        quant, _, _ = self._historical_fixture(cost_method='average')
+        batch = self._historical_preview(quant, 1200)
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 1800)
+        self.assertEqual(batch.move_ids.value, 300 * 276)
+        fifo_quant, _, _ = self._historical_fixture(cost_method='fifo')
+        fifo_batch = self._historical_preview(fifo_quant, 1200)
+        with self.assertRaisesRegex(UserError, 'cannot safely preserve the stock cost'):
+            fifo_batch.action_apply_historical()
+        self.assertEqual(fifo_batch.state, 'preview')
+        self.assertEqual(fifo_quant.quantity, 2100)
+        self.assertFalse(fifo_quant.inventory_quantity_set)
+
+    def test_historical_stale_cutoff_and_current_balance(self):
+        quant, receipt, later = self._historical_fixture()
+        batch = self._historical_preview(quant, 1200)
+        later.date = receipt.date
+        with self.assertRaisesRegex(UserError, 'historical on-hand changed'):
+            batch.action_apply_historical()
+        later.date = batch.cutoff
+        destination = self.location.copy({'name': 'Later transfer'})
+        self._done_count_move(quant.product_id, self.location, destination, 100, batch.cutoff)
+        with self.assertRaisesRegex(UserError, 'on-hand quantity changed'):
+            batch.action_apply_historical()
+
+    def test_historical_pending_count_and_locked_period(self):
+        quant, _, _ = self._historical_fixture()
+        quant.write({'inventory_quantity': 50, 'inventory_quantity_set': True})
+        batch = self._historical_preview(quant, 0)
+        self.assertEqual(len(batch.line_ids), 1)
+        self.assertEqual(batch.line_ids.new_count, 0)
+        with self.assertRaisesRegex(UserError, 'pending physical count'):
+            batch.action_apply_historical()
+        quant.action_clear_inventory_quantity()
+        if 'fiscalyear_lock_date' in self.env.company._fields:
+            batch = self._historical_preview(quant, 0)
+            self.env.company.fiscalyear_lock_date = batch.count_date
+            with self.assertRaisesRegex(UserError, 'closed accounting period'):
+                batch.action_apply_historical()
+
+    def test_historical_negative_balance_and_later_transfer(self):
+        quant, receipt, later = self._historical_fixture()
+        customer = self.env.ref('stock.stock_location_customers')
+        self._done_count_move(quant.product_id, self.location, customer, 1600, receipt.date)
+        destination = self.location.copy({'name': 'Later transfer'})
+        self._done_count_move(quant.product_id, self.location, destination, 100, later.date)
+        batch = self._historical_preview(quant, 0)
+        self.assertEqual(batch.line_ids.cutoff_on_hand, -100)
+        self.assertEqual(batch.line_ids.historical_adjustment, 100)
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 500)
+        self.assertEqual(batch.move_ids.location_dest_id, self.location)
+        self.assertEqual(batch.move_ids.quantity, 100)
 
     def test_mixed_counts_update_existing_without_moves(self):
         template = self._template()

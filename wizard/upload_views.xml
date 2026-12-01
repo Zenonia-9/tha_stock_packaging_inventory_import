@@ -4,9 +4,11 @@
         <field name="model">tha.inventory.count.upload</field>
         <field name="arch" type="xml">
             <form string="Upload Packaging Counts">
-                <p>Upload the count sheet downloaded from Physical Inventory. Only existing lines will be updated after you review the conversion.</p>
+                <p>Upload the count sheet downloaded from Physical Inventory. Review the converted quantities and stock basis in the preview before applying a count.</p>
                 <group>
                     <field name="company_id"/>
+                    <field name="count_mode"/>
+                    <field name="count_date" invisible="count_mode != 'historical'" required="count_mode == 'historical'"/>
                     <field name="file_data" filename="filename"/>
                     <field name="filename" invisible="1"/>
                 </group>

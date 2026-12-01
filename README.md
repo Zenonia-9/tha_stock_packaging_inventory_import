@@ -71,3 +71,20 @@ new count, responsible user and confirmation time.
   intended for normal inventory use.
 
 See [VALIDATION.md](VALIDATION.md) for the THA installation and validation results.
+
+## Historical counts
+
+Select **Historical Count** in **Upload Counts** and enter a past count date.
+Preview shows the converted quantity, on-hand stock at the end of that date
+in the company contact timezone (UTC when unset), the historical adjustment,
+current on-hand, and projected current on-hand. Preview does not stage quantities
+in Physical Inventory. Blank counts are skipped and explicit zero counts are included.
+
+An inventory manager applies the reviewed batch from **Apply Historical Count**.
+Later moves remain in their original periods. If stock has changed since preview,
+upload again to review the updated calculation. Applied batches link to their stock
+moves for audit. Closed periods, existing pending counts, and unsafe valuations
+block apply. Historical apply supports standard costs that match at the cutoff and
+today, and non-lot AVCO with a positive historical cost basis, matching current
+cost, and subsequent receipts at the same unit cost. FIFO, unsupported costing,
+and adjustments that can post real-time accounting entries require separate review.

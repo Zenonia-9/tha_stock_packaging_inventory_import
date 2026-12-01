@@ -12,6 +12,11 @@ class InventoryCountUpload(models.TransientModel):
     _description = 'Upload a packaging physical count sheet'
 
     company_id = fields.Many2one('res.company', required=True, readonly=True, default=lambda self: self.env.company)
+    count_mode = fields.Selection(
+        [('current', 'Current Count'), ('historical', 'Historical Count')],
+        required=True, default='current',
+    )
+    count_date = fields.Date(string='Count Date')
     file_data = fields.Binary(string='Counting Workbook', required=True)
     filename = fields.Char()
 
@@ -28,4 +33,6 @@ class InventoryCountUpload(models.TransientModel):
             data = base64.b64decode(self.file_data, validate=True)
         except (ValueError, binascii.Error) as error:
             raise UserError(_('The uploaded file could not be read.')) from error
-        return self.env['tha.inventory.count.import']._preview_upload(data, self.filename).open_action()
+        return self.env['tha.inventory.count.import']._preview_upload(
+            data, self.filename, count_mode=self.count_mode, count_date=self.count_date,
+        ).open_action()

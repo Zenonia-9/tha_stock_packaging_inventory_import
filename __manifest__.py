@@ -1,6 +1,6 @@
 {
     'name': 'Physical Inventory Counts by Packaging',
-    'version': '19.0.1.1.3',
+    'version': '19.0.1.2.0',
     'category': 'Inventory/Inventory',
     'summary': 'Create or update physical inventory lines from one-row packaging counts',
     'depends': ['stock'],
