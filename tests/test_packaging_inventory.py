@@ -224,7 +224,7 @@ class TestPackagingInventory(TransactionCase):
         self.assertEqual(later.value, 600 * 277)
         self.assertEqual(quant.quantity, 2102)
 
-    def test_historical_zero_cost_balance_requires_explicit_approval(self):
+    def test_historical_zero_cost_balance_uses_dated_receipt(self):
         if 'cost_method' not in self.env['product.product']._fields:
             self.skipTest('Stock accounting is required for costing tests.')
         quant, receipt, later = self._historical_fixture(cost_method='average')
@@ -234,9 +234,8 @@ class TestPackagingInventory(TransactionCase):
         ])
         batch = self._historical_preview(quant, 1501)
         line = batch.line_ids
-        self.assertIn('No reliable cutoff cost', line.valuation_blocker)
-        line.write({'approved_zero_cost': True, 'approved_cost_reference': 'Documented zero cost'})
-        batch.action_review_valuation()
+        self.assertFalse(line.valuation_blocker)
+        self.assertIn('Zero-valued supplier receipt', line.valuation_cost_source)
         batch.action_apply_historical()
         self.assertEqual(quant.quantity, 2101)
         self.assertEqual(batch.move_ids.value, 0)

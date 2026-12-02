@@ -151,7 +151,30 @@ class InventoryCountValuation(models.Model):
               or (cutoff_qty * cutoff_value < 0 and not currency.is_zero(cutoff_value))
               or (product.cost_method == 'average' and not currency.is_zero(cutoff_value)
                   and (cost <= 0 or currency.compare_amounts(cutoff_qty * cost, cutoff_value)))):
-            reason = _('Company cutoff quantity and valuation disagree. Reconcile the dated stock history.')
+            audit_rows = self.env['stock.avco.report'].sudo().search([
+                ('company_id', '=', company.id), ('product_id', '=', product.id),
+                ('date', '<=', cutoff),
+            ], order='date, id') if 'stock.avco.report' in self.env else []
+            if audit_rows:
+                audit_value = 0.0
+                audit_qty = 0.0
+                for record in audit_rows:
+                    if record.res_model_name == 'product.value':
+                        audit_value = record.value * audit_qty
+                    else:
+                        audit_qty += record.quantity
+                        audit_value += record.value
+                reason = _(
+                    'Company cutoff quantity and valuation disagree. Replay: %(qty)s units, %(value)s. '
+                    'AVCO Justification: %(report_qty)s units, %(report_value)s. '
+                    'Recorded moves: %(audit_qty)s units, %(audit_value)s. Last reference: %(reference)s.',
+                    qty=cutoff_qty, value=currency.format(cutoff_value), audit_qty=audit_qty,
+                    audit_value=currency.format(audit_value), reference=audit_rows[-1].reference,
+                    report_qty=audit_rows[-1].total_quantity,
+                    report_value=currency.format(audit_rows[-1].total_value),
+                )
+            else:
+                reason = _('Company cutoff quantity and valuation disagree. Reconcile the dated stock history.')
         elif product.cost_method == 'standard' and not math.isclose(cost, product.standard_price, rel_tol=1e-9, abs_tol=1e-9):
             reason = _('Standard cost changed since the cutoff.')
         elif product.cost_method == 'average' and any(delta < 0 for delta in deltas) and cutoff_qty <= 0:
@@ -232,6 +255,13 @@ class InventoryCountValuation(models.Model):
             return reset.value, _('Dated product cost record #%s', reset.id), False
         if receipt and (not reset or receipt.date > reset.date) and receipt.value > 0:
             return receipt.value / receipt._get_valued_qty(), _('Dated receipt %s', receipt.reference), False
+        currency = self.company_id.currency_id
+        if reset and (not receipt or reset.date >= receipt.date) and reset.value == 0 and reset.date.year > 1:
+            return 0, _('Zero cost recorded on %(date)s, cost record #%(id)s', date=reset.date, id=reset.id), False
+        if (receipt and (not reset or receipt.date > reset.date)
+                and currency.is_zero(receipt.value) and currency.is_zero(receipt._get_value(at_date=cutoff))):
+            return 0, _('Zero-valued supplier receipt %(reference)s dated %(date)s',
+                        reference=receipt.reference, date=receipt.date), False
         return 0, False, _('No reliable cutoff cost was found. Enter an approved cutoff unit cost and its evidence.')
 
     def _replay_valued_moves(self, product, moves, quantity, value, cost):
