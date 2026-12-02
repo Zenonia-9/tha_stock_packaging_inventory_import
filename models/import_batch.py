@@ -220,6 +220,7 @@ class InventoryCountImport(models.Model):
                ('fiscalyear_lock_date', 'hard_lock_date') if field in company._fields):
             raise UserError(_('The count date is in a closed accounting period.'))
         products_checked = set()
+        revaluations = {}
         for line, row, quant, target in updates:
             product = self.env['product.product'].browse(row['identity']['product_id']).with_company(company)
             if 'valuation' not in product._fields:
@@ -241,18 +242,70 @@ class InventoryCountImport(models.Model):
                 continue
             if product.cost_method == 'average' and not product.lot_valuated:
                 historical_cost, historical_value = product._run_avco(at_date=effective_date)
-                if historical_value > 0 and math.isclose(
-                    historical_cost, product.standard_price, rel_tol=1e-9, abs_tol=1e-9,
-                ):
-                    later_receipts = self.env['stock.move'].sudo().search([
+                if historical_value > 0 and historical_cost > 0:
+                    later_moves = self.env['stock.move'].sudo().search([
                         ('company_id', '=', company.id), ('product_id', '=', product.id),
                         ('state', '=', 'done'), ('date', '>=', self.cutoff),
-                        '|', ('is_in', '=', True), ('is_dropship', '=', True),
+                        '|', '|', ('is_in', '=', True), ('is_out', '=', True), ('is_dropship', '=', True),
                     ])
-                    if all(math.isclose(move.value, historical_cost * move._get_valued_qty(),
-                                        rel_tol=1e-9, abs_tol=1e-6) for move in later_receipts):
+                    if math.isclose(historical_cost, product.standard_price, rel_tol=1e-9, abs_tol=1e-9) and all(
+                        math.isclose(move.value, historical_cost * move._get_valued_qty(), rel_tol=1e-9, abs_tol=1e-6)
+                        for move in later_moves if move.is_in or move.is_dropship
+                    ):
+                        continue
+                    positive_rows = all(
+                        item.historical_adjustment > 0
+                        for item, source, _, _ in updates if source['identity']['product_id'] == product.id
+                    )
+                    value_reset = self.env['product.value'].sudo().search_count([
+                        ('company_id', '=', company.id), ('product_id', '=', product.id),
+                        ('move_id', '=', False), ('date', '>=', self.cutoff),
+                    ], limit=1)
+                    if positive_rows and not value_reset and all(
+                        move.is_in and not move.is_out and not move.is_dropship for move in later_moves
+                    ):
+                        revaluations[product.id] = (
+                            historical_cost, historical_value, product._run_avco()[1],
+                            dict(zip(later_moves.ids, later_moves.mapped('value'))),
+                        )
                         continue
             raise UserError(_('Historical apply cannot safely preserve the stock cost of %s. The preview is available for review.', product.display_name))
+
+        return revaluations
+
+    # Move-specific values take effect at the same date as the stock correction.
+    def _value_historical_additions(self, moves, revaluations, effective_date):
+        currency = self.company_id.currency_id
+        for product_id, (cost, old_value, old_current_value, later_values) in revaluations.items():
+            additions = moves.sudo().filtered(lambda move: move.product_id.id == product_id)
+            if not additions or any(not move.is_in or not move.is_valued for move in additions):
+                raise UserError(_('Odoo could not value the historical addition. The batch was rolled back.'))
+            if additions.account_move_id or ('analytic_account_line_ids' in additions._fields and additions.analytic_account_line_ids):
+                raise UserError(_('The historical addition generated accounting or analytic entries. The batch was rolled back.'))
+            values = [{
+                'move_id': move.id, 'company_id': self.company_id.id,
+                'date': effective_date, 'value': currency.round(cost * move._get_valued_qty()),
+                'description': _('Historical packaging count %s at cutoff average cost', self.display_name),
+            } for move in additions]
+            self.env['product.value'].sudo().create(values)
+            product = additions.product_id.with_company(self.company_id)
+            added_value = sum(value['value'] for value in values)
+            expected = old_value + added_value
+            later = moves.sudo().browse(later_values)
+            if any(currency.compare_amounts(move.value, later_values[move.id]) for move in later):
+                raise UserError(_('A later receipt value changed. The batch was rolled back.'))
+            cutoff_value = product._run_avco(at_date=effective_date)[1]
+            current_value = product._run_avco()[1]
+            expected_current = old_current_value + added_value
+            if (currency.compare_amounts(cutoff_value, expected)
+                    or currency.compare_amounts(current_value, expected_current)):
+                raise UserError(_(
+                    'Historical valuation did not reconcile for %(product)s. '
+                    'Cutoff value %(cutoff)s, expected %(expected)s. '
+                    'Current value %(current)s, expected %(expected_current)s. The batch was rolled back.',
+                    product=product.display_name, cutoff=cutoff_value, expected=expected,
+                    current=current_value, expected_current=expected_current,
+                ))
 
     def _apply_historical_updates(self, updates):
         effective_date = self.cutoff - timedelta(seconds=1)
@@ -271,7 +324,7 @@ class InventoryCountImport(models.Model):
                 if uom.compare(projected, 0) < 0 or (product.tracking == 'serial' and uom.compare(projected, 1) > 0):
                     raise UserError(_('Row %s would produce an invalid current on-hand quantity.', line.source_row))
                 staged.append((line, row, quant, projected))
-        self._check_historical_valuation(staged, effective_date)
+        revaluations = self._check_historical_valuation(staged, effective_date)
         moves = self.env['stock.move']
         if staged:
             # Staging and native apply run in the same transaction, with the reviewed delta
@@ -289,6 +342,7 @@ class InventoryCountImport(models.Model):
             if (len(moves) != len(staged) or any(move.date != effective_date or not move.move_line_ids
                     or any(line.date != effective_date for line in move.move_line_ids) for move in moves)):
                 raise UserError(_('Odoo did not post every adjustment at the reviewed date. The batch was rolled back.'))
+            self._value_historical_additions(moves, revaluations, effective_date)
             for move in moves.sudo():
                 if 'is_valued' in move._fields and move.is_valued and move.is_in:
                     historical_value = move._get_value(at_date=effective_date)

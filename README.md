@@ -88,3 +88,8 @@ block apply. Historical apply supports standard costs that match at the cutoff a
 today, and non-lot AVCO with a positive historical cost basis, matching current
 cost, and subsequent receipts at the same unit cost. FIFO, unsupported costing,
 and adjustments that can post real-time accounting entries require separate review.
+
+A positive non-lot AVCO correction can also use the cutoff average cost when
+later valued moves are receipts only and there is no later cost reset. The
+batch keeps receipt values and checks the replayed valuation at the cutoff and
+today. It rolls back if the values do not reconcile.

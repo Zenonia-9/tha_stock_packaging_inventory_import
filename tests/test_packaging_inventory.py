@@ -147,6 +147,23 @@ class TestPackagingInventory(TransactionCase):
         self.assertEqual(fifo_quant.quantity, 2100)
         self.assertFalse(fifo_quant.inventory_quantity_set)
 
+    def test_historical_average_cost_addition_preserves_later_receipt_value(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        quant, receipt, later = self._historical_fixture(cost_method='average')
+        self.env['product.value'].create([
+            {'move_id': move.id, 'value': value, 'date': move.date, 'company_id': self.env.company.id}
+            for move, value in ((receipt, 1500 * 276), (later, 600 * 277))
+        ])
+        batch = self._historical_preview(quant, 1510)
+        self.assertEqual(batch.line_ids.historical_adjustment, 10)
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 2110)
+        self.assertEqual(batch.move_ids.value, 10 * 276)
+        self.assertEqual(later.value, 600 * 277)
+        self.assertAlmostEqual(quant.product_id._run_avco(at_date=batch.move_ids.date)[1], 1510 * 276)
+        self.assertAlmostEqual(quant.product_id._run_avco()[1], 1510 * 276 + 600 * 277)
+
     def test_historical_stale_cutoff_and_current_balance(self):
         quant, receipt, later = self._historical_fixture()
         batch = self._historical_preview(quant, 1200)
