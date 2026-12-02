@@ -221,6 +221,10 @@ class InventoryCountImport(models.Model):
             raise UserError(_('The count date is in a closed accounting period.'))
         products_checked = set()
         revaluations = {}
+        blocked = []
+        adjustments = defaultdict(list)
+        for line, row, *_rest in updates:
+            adjustments[row['identity']['product_id']].append(line.historical_adjustment)
         for line, row, quant, target in updates:
             product = self.env['product.product'].browse(row['identity']['product_id']).with_company(company)
             if 'valuation' not in product._fields:
@@ -231,7 +235,9 @@ class InventoryCountImport(models.Model):
             if product.valuation == 'real_time' and (
                 location.valuation_account_id or adjustment_location.valuation_account_id
             ):
-                raise UserError(_('Historical apply is unavailable for %s because the adjustment can post accounting entries before backdating.', product.display_name))
+                blocked.append(_('Row %(row)s, %(product)s: the adjustment can post accounting entries before backdating.',
+                                 row=line.source_row, product=product.display_name))
+                continue
             if product in products_checked:
                 continue
             products_checked.add(product)
@@ -242,21 +248,21 @@ class InventoryCountImport(models.Model):
                 continue
             if product.cost_method == 'average' and not product.lot_valuated:
                 historical_cost, historical_value = product._run_avco(at_date=effective_date)
-                if historical_value > 0 and historical_cost > 0:
+                if historical_value and historical_cost > 0:
                     later_moves = self.env['stock.move'].sudo().search([
                         ('company_id', '=', company.id), ('product_id', '=', product.id),
                         ('state', '=', 'done'), ('date', '>=', self.cutoff),
                         '|', '|', ('is_in', '=', True), ('is_out', '=', True), ('is_dropship', '=', True),
                     ])
-                    if math.isclose(historical_cost, product.standard_price, rel_tol=1e-9, abs_tol=1e-9) and all(
+                    if historical_value > 0 and math.isclose(
+                        historical_cost, product.standard_price, rel_tol=1e-9, abs_tol=1e-9,
+                    ) and all(
                         math.isclose(move.value, historical_cost * move._get_valued_qty(), rel_tol=1e-9, abs_tol=1e-6)
                         for move in later_moves if move.is_in or move.is_dropship
                     ):
                         continue
-                    positive_rows = all(
-                        item.historical_adjustment > 0
-                        for item, source, _, _ in updates if source['identity']['product_id'] == product.id
-                    )
+                    product_adjustments = adjustments[product.id]
+                    positive_rows = all(quantity > 0 for quantity in product_adjustments)
                     value_reset = self.env['product.value'].sudo().search_count([
                         ('company_id', '=', company.id), ('product_id', '=', product.id),
                         ('move_id', '=', False), ('date', '>=', self.cutoff),
@@ -264,19 +270,42 @@ class InventoryCountImport(models.Model):
                     if positive_rows and not value_reset and all(
                         move.is_in and not move.is_out and not move.is_dropship for move in later_moves
                     ):
+                        negative_quantity = 0
+                        if historical_value < 0:
+                            # Use the company-wide valued quantity, including locations outside this batch.
+                            # A single positive move must clear the deficit before later receipts are replayed.
+                            negative_quantity = self._avco_quantity_at_cutoff(product, effective_date)
+                            if (len(product_adjustments) != 1
+                                    or product.uom_id.compare(negative_quantity, 0) >= 0
+                                    or product.uom_id.compare(negative_quantity + product_adjustments[0], 0) <= 0):
+                                blocked.append(_(
+                                    '%(product)s: one addition must bring the negative company balance above zero.',
+                                    product=product.display_name,
+                                ))
+                                continue
                         revaluations[product.id] = (
                             historical_cost, historical_value, product._run_avco()[1],
-                            dict(zip(later_moves.ids, later_moves.mapped('value'))),
+                            dict(zip(later_moves.ids, later_moves.mapped('value'))), negative_quantity,
                         )
                         continue
-            raise UserError(_('Historical apply cannot safely preserve the stock cost of %s. The preview is available for review.', product.display_name))
+            blocked.append(_('%s: the historical stock cost could not be safely preserved.', product.display_name))
+        if blocked:
+            raise UserError(_('Review these valuation blockers before applying the batch:\n%s', '\n'.join(blocked)))
 
         return revaluations
+
+    def _avco_quantity_at_cutoff(self, product, cutoff):
+        moves = self.env['stock.move'].sudo().search([
+            ('company_id', '=', self.company_id.id), ('product_id', '=', product.id),
+            ('state', '=', 'done'), ('date', '<=', cutoff),
+            '|', ('is_in', '=', True), ('is_out', '=', True),
+        ])
+        return sum((int(move.is_in) - int(move.is_out)) * move._get_valued_qty() for move in moves)
 
     # Move-specific values take effect at the same date as the stock correction.
     def _value_historical_additions(self, moves, revaluations, effective_date):
         currency = self.company_id.currency_id
-        for product_id, (cost, old_value, old_current_value, later_values) in revaluations.items():
+        for product_id, (cost, old_value, old_current_value, later_values, negative_quantity) in revaluations.items():
             additions = moves.sudo().filtered(lambda move: move.product_id.id == product_id)
             if not additions or any(not move.is_in or not move.is_valued for move in additions):
                 raise UserError(_('Odoo could not value the historical addition. The batch was rolled back.'))
@@ -297,6 +326,15 @@ class InventoryCountImport(models.Model):
             cutoff_value = product._run_avco(at_date=effective_date)[1]
             current_value = product._run_avco()[1]
             expected_current = old_current_value + added_value
+            if negative_quantity:
+                added_qty = additions.ensure_one()._get_valued_qty()
+                corrected_qty = negative_quantity + added_qty
+                if product.uom_id.compare(corrected_qty, 0) <= 0:
+                    raise UserError(_('The valued adjustment did not clear the historical deficit. The batch was rolled back.'))
+                # When a receipt clears negative stock, Odoo values only the positive
+                # remainder at the receipt cost. Later receipts add their original values.
+                expected = corrected_qty * added_value / added_qty
+                expected_current = expected + sum(later_values.values())
             if (currency.compare_amounts(cutoff_value, expected)
                     or currency.compare_amounts(current_value, expected_current)):
                 raise UserError(_(

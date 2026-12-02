@@ -93,3 +93,8 @@ A positive non-lot AVCO correction can also use the cutoff average cost when
 later valued moves are receipts only and there is no later cost reset. The
 batch keeps receipt values and checks the replayed valuation at the cutoff and
 today. It rolls back if the values do not reconcile.
+
+A single positive non-lot AVCO adjustment can also clear a negative company-wide
+cutoff quantity when subsequent valued moves are receipts only and no cost reset
+intervenes. Apply verifies the positive remainder at the cutoff cost and carries
+forward the original receipt values. The batch lists valuation blockers together.

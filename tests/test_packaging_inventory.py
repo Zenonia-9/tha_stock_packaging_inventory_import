@@ -141,7 +141,7 @@ class TestPackagingInventory(TransactionCase):
         self.assertEqual(batch.move_ids.value, 300 * 276)
         fifo_quant, _, _ = self._historical_fixture(cost_method='fifo')
         fifo_batch = self._historical_preview(fifo_quant, 1200)
-        with self.assertRaisesRegex(UserError, 'cannot safely preserve the stock cost'):
+        with self.assertRaisesRegex(UserError, 'historical stock cost could not be safely preserved'):
             fifo_batch.action_apply_historical()
         self.assertEqual(fifo_batch.state, 'preview')
         self.assertEqual(fifo_quant.quantity, 2100)
@@ -163,6 +163,27 @@ class TestPackagingInventory(TransactionCase):
         self.assertEqual(later.value, 600 * 277)
         self.assertAlmostEqual(quant.product_id._run_avco(at_date=batch.move_ids.date)[1], 1510 * 276)
         self.assertAlmostEqual(quant.product_id._run_avco()[1], 1510 * 276 + 600 * 277)
+
+    def test_historical_avco_addition_clears_negative_cutoff(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        quant, receipt, later = self._historical_fixture(cost_method='average')
+        product = quant.product_id
+        customer = self.env.ref('stock.stock_location_customers')
+        self._done_count_move(product, self.location, customer, 1600, receipt.date)
+        self.env['product.value'].create([
+            {'move_id': move.id, 'value': value, 'date': move.date, 'company_id': self.env.company.id}
+            for move, value in ((receipt, 1500 * 276), (later, 600 * 277))
+        ])
+        batch = self._historical_preview(quant, 500)
+        self.assertEqual(batch.line_ids.cutoff_on_hand, -100)
+        self.assertEqual(batch.line_ids.historical_adjustment, 600)
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 1100)
+        self.assertEqual(batch.move_ids.value, 600 * 276)
+        self.assertEqual(later.value, 600 * 277)
+        self.assertAlmostEqual(product._run_avco(at_date=batch.move_ids.date)[1], 500 * 276)
+        self.assertAlmostEqual(product._run_avco()[1], 500 * 276 + 600 * 277)
 
     def test_historical_stale_cutoff_and_current_balance(self):
         quant, receipt, later = self._historical_fixture()
