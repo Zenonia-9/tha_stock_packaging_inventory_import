@@ -1,6 +1,7 @@
 import base64
 import io
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import openpyxl
 
@@ -92,7 +93,9 @@ class TestPackagingInventory(TransactionCase):
 
     def _historical_preview(self, quant, count):
         data = self._edit_file(self._template(quant | self.quants), {quant.id: {5: count}})
-        return self.batches._preview_upload(data, 'Counts.xlsx', 'historical', '2024-10-31')
+        batch = self.batches._preview_upload(data, 'Counts.xlsx', 'historical', '2024-10-31')
+        batch.action_review_valuation()
+        return batch
 
     def test_historical_albumin_preview_apply_and_audit(self):
         quant, receipt, later = self._historical_fixture()
@@ -141,7 +144,7 @@ class TestPackagingInventory(TransactionCase):
         self.assertEqual(batch.move_ids.value, 300 * 276)
         fifo_quant, _, _ = self._historical_fixture(cost_method='fifo')
         fifo_batch = self._historical_preview(fifo_quant, 1200)
-        with self.assertRaisesRegex(UserError, 'historical stock cost could not be safely preserved'):
+        with self.assertRaisesRegex(UserError, 'costing configuration is unsupported'):
             fifo_batch.action_apply_historical()
         self.assertEqual(fifo_batch.state, 'preview')
         self.assertEqual(fifo_quant.quantity, 2100)
@@ -184,6 +187,117 @@ class TestPackagingInventory(TransactionCase):
         self.assertEqual(later.value, 600 * 277)
         self.assertAlmostEqual(product._run_avco(at_date=batch.move_ids.date)[1], 500 * 276)
         self.assertAlmostEqual(product._run_avco()[1], 500 * 276 + 600 * 277)
+
+    def test_historical_zero_balance_requires_evidence_and_preserves_later_receipt(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        self.env.company.partner_id.tz = 'Asia/Yangon'
+        category = self.env['product.category'].create({
+            'name': 'Empty cutoff AVCO', 'property_cost_method': 'average',
+        })
+        product = self.env['product.product'].create({
+            'name': 'No dated cutoff evidence', 'is_storable': True, 'uom_id': self.unit.id,
+            'categ_id': category.id,
+        })
+        supplier = self.env.ref('stock.stock_location_suppliers')
+        later = self._done_count_move(product, supplier, self.location, 2100, datetime(2024, 11, 1))
+        self.env['product.value'].create({
+            'move_id': later.id, 'value': 600 * 277, 'date': later.date, 'company_id': self.env.company.id,
+        })
+        quant = self.env['stock.quant'].search([
+            ('product_id', '=', product.id), ('location_id', '=', self.location.id),
+        ])
+        before = self.env['stock.move'].search_count([])
+        batch = self._historical_preview(quant, 2)
+        line = batch.line_ids.ensure_one()
+        self.assertIn('No reliable cutoff cost', line.valuation_blocker or str(line.read(['valuation_cutoff_qty', 'valuation_cost_source'])))
+        self.assertEqual(self.env['stock.move'].search_count([]), before)
+        self.assertFalse(quant.inventory_quantity_set)
+        line.write({'approved_cutoff_cost': 275, 'approved_cost_reference': 'October valuation memo'})
+        with self.assertRaisesRegex(UserError, 'Run Review Valuation'):
+            batch.action_apply_historical()
+        batch.action_review_valuation()
+        self.assertFalse(line.valuation_blocker)
+        self.assertEqual(line.valuation_projected_cutoff, 550)
+        batch.action_apply_historical()
+        self.assertEqual(batch.move_ids.value, 550)
+        self.assertEqual(later.value, 600 * 277)
+        self.assertEqual(quant.quantity, 2102)
+
+    def test_historical_zero_cost_balance_requires_explicit_approval(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        quant, receipt, later = self._historical_fixture(cost_method='average')
+        self.env['product.value'].create([
+            {'move_id': move.id, 'value': 0, 'date': move.date, 'company_id': self.env.company.id}
+            for move in (receipt, later)
+        ])
+        batch = self._historical_preview(quant, 1501)
+        line = batch.line_ids
+        self.assertIn('No reliable cutoff cost', line.valuation_blocker)
+        line.write({'approved_zero_cost': True, 'approved_cost_reference': 'Documented zero cost'})
+        batch.action_review_valuation()
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 2101)
+        self.assertEqual(batch.move_ids.value, 0)
+
+    def test_historical_negative_to_zero(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        quant, receipt, later = self._historical_fixture(cost_method='average')
+        customer = self.env.ref('stock.stock_location_customers')
+        self._done_count_move(quant.product_id, self.location, customer, 1600, receipt.date)
+        self.env['product.value'].create([
+            {'move_id': move.id, 'value': value, 'date': move.date, 'company_id': self.env.company.id}
+            for move, value in ((receipt, 1500 * 276), (later, 600 * 277))
+        ])
+        batch = self._historical_preview(quant, 0)
+        self.assertEqual(batch.line_ids.valuation_cutoff_qty, -100)
+        self.assertEqual(batch.line_ids.valuation_projected_cutoff, 0)
+        batch.action_apply_historical()
+        self.assertEqual(batch.move_ids.value, 100 * 276)
+        self.assertEqual(quant.quantity, 600)
+        self.assertEqual(later.value, 600 * 277)
+
+    def test_historical_avco_decrease_with_later_different_cost(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        quant, receipt, later = self._historical_fixture(cost_method='average')
+        self.env['product.value'].create([
+            {'move_id': move.id, 'value': value, 'date': move.date, 'company_id': self.env.company.id}
+            for move, value in ((receipt, 1500 * 276), (later, 600 * 277))
+        ])
+        batch = self._historical_preview(quant, 1430)
+        line = batch.line_ids
+        self.assertFalse(line.valuation_blocker)
+        self.assertEqual(line.valuation_projected_cutoff, 1430 * 276)
+        batch.action_apply_historical()
+        self.assertEqual(batch.move_ids.value, 70 * 276)
+        self.assertEqual(later.value, 600 * 277)
+        self.assertEqual(quant.quantity, 2030)
+
+    def test_historical_review_flags_inconsistent_signs_and_later_outgoing_value(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        quant, receipt, later = self._historical_fixture(cost_method='average')
+        model = type(quant.product_id)
+        with patch.object(model, '_run_avco', return_value=(-25, 37500)):
+            inconsistent = self._historical_preview(quant, 1450)
+            self.assertIn('quantity and valuation disagree', inconsistent.line_ids.valuation_blocker)
+
+        self.env['product.value'].create([
+            {'move_id': move.id, 'value': value, 'date': move.date, 'company_id': self.env.company.id}
+            for move, value in ((receipt, 1500 * 276), (later, 600 * 277))
+        ])
+        customer = self.env.ref('stock.stock_location_customers')
+        outgoing = self._done_count_move(quant.product_id, self.location, customer, 100, later.date + timedelta(days=1))
+        value = outgoing.value
+        blocked = self._historical_preview(quant, 1000)
+        self.assertIn('would require a cost or journal correction', blocked.line_ids.valuation_blocker)
+        with self.assertRaisesRegex(UserError, 'cost or journal correction'):
+            blocked.action_apply_historical()
+        self.assertEqual(outgoing.value, value)
+        self.assertEqual(quant.quantity, 2000)
 
     def test_historical_stale_cutoff_and_current_balance(self):
         quant, receipt, later = self._historical_fixture()

@@ -24,6 +24,8 @@
                 <header>
                     <button name="action_confirm" type="object" string="Update Counted Quantities" class="btn-primary"
                             invisible="state != 'preview' or count_mode == 'historical'" confirm="Replace the existing counted quantities with these totals? Stock adjustments will still require the normal Apply action."/>
+                    <button name="action_review_valuation" type="object" string="Review Valuation"
+                            groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"/>
                     <button name="action_apply_historical" type="object" string="Apply Historical Count" class="btn-primary"
                             groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"
                             confirm="Apply the reviewed stock adjustments at the historical cutoff?"/>
@@ -41,6 +43,7 @@
                             <field name="count_mode"/>
                             <field name="count_date" invisible="count_mode != 'historical'"/>
                             <field name="cutoff_timezone" invisible="count_mode != 'historical'"/>
+                            <field name="valuation_reviewed_at" invisible="count_mode != 'historical'"/>
                             <field name="line_count"/>
                             <field name="file_data" filename="filename"/>
                             <field name="filename" invisible="1"/>
@@ -101,6 +104,33 @@
                     </field>
                 </sheet>
             </form>
+        </field>
+    </record>
+    <record id="inventory_count_valuation_review_list" model="ir.ui.view">
+        <field name="name">tha.inventory.count.import.line.valuation.review.list</field>
+        <field name="model">tha.inventory.count.import.line</field>
+        <field name="arch" type="xml">
+            <list string="Historical Valuation Review" editable="bottom" create="0" delete="0"
+                  decoration-danger="valuation_blocker">
+                <field name="source_row"/>
+                <field name="internal_reference"/>
+                <field name="product_name"/>
+                <field name="location_name"/>
+                <field name="historical_adjustment"/>
+                <field name="unit_name"/>
+                <field name="valuation_currency_id" column_invisible="True"/>
+                <field name="valuation_cutoff_qty"/>
+                <field name="valuation_cutoff_value"/>
+                <field name="valuation_unit_cost"/>
+                <field name="valuation_cost_source"/>
+                <field name="valuation_projected_cutoff"/>
+                <field name="valuation_projected_current"/>
+                <field name="valuation_blocker"/>
+                <field name="approved_cutoff_cost"/>
+                <field name="approved_cost_reference"/>
+                <field name="approved_zero_cost"/>
+                <field name="approved_cost_by" optional="hide"/>
+            </list>
         </field>
     </record>
     <record id="action_inventory_count_imports" model="ir.actions.act_window">

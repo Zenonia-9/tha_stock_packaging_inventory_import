@@ -80,21 +80,17 @@ in the company contact timezone (UTC when unset), the historical adjustment,
 current on-hand, and projected current on-hand. Preview does not stage quantities
 in Physical Inventory. Blank counts are skipped and explicit zero counts are included.
 
-An inventory manager applies the reviewed batch from **Apply Historical Count**.
-Later moves remain in their original periods. If stock has changed since preview,
-upload again to review the updated calculation. Applied batches link to their stock
-moves for audit. Closed periods, existing pending counts, and unsafe valuations
-block apply. Historical apply supports standard costs that match at the cutoff and
-today, and non-lot AVCO with a positive historical cost basis, matching current
-cost, and subsequent receipts at the same unit cost. FIFO, unsupported costing,
-and adjustments that can post real-time accounting entries require separate review.
+An inventory manager opens **Review Valuation** before applying a historical
+batch. Every changed row shows the internal reference, cutoff quantity and
+value, proposed unit cost and evidence, projected cutoff and current values,
+and any blocker. A manager can record an approved October unit cost and its
+supporting reference when dated evidence is missing. Explicitly select
+**Approve Documented Zero Cost** when the supporting evidence confirms zero.
+After approving a cost, return to the batch and run **Review Valuation** again.
 
-A positive non-lot AVCO correction can also use the cutoff average cost when
-later valued moves are receipts only and there is no later cost reset. The
-batch keeps receipt values and checks the replayed valuation at the cutoff and
-today. It rolls back if the values do not reconcile.
-
-A single positive non-lot AVCO adjustment can also clear a negative company-wide
-cutoff quantity when subsequent valued moves are receipts only and no cost reset
-intervenes. Apply verifies the positive remainder at the cutoff cost and carries
-forward the original receipt values. The batch lists valuation blockers together.
+Apply rechecks the review against live stock and valuation. Eligible AVCO
+corrections use the reviewed cutoff cost, including exact-zero deficit
+corrections and decreases from positive stock. Subsequent receipts keep their
+original values. Inconsistent history, unsupported costing and later moves
+that would require separately correcting recorded costs or journal entries
+remain blocked. A failed reconciliation rolls back the entire batch.

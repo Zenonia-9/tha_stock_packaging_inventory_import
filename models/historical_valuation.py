@@ -1,0 +1,328 @@
+import hashlib
+import json
+import math
+from collections import defaultdict
+from datetime import timedelta
+
+from odoo import _, fields, models
+from odoo.exceptions import UserError
+
+from .common import internal, require_manager
+
+
+class InventoryCountValuation(models.Model):
+    _inherit = 'tha.inventory.count.import'
+
+    def action_review_valuation(self):
+        self.ensure_one()
+        require_manager(self.env)
+        self.check_access('write')
+        self.lock_for_update()
+        self.invalidate_recordset(['state', 'valuation_signature'])
+        if self.state != 'preview' or self.count_mode != 'historical' or self.company_id != self.env.company:
+            raise UserError(_('Open a historical preview in the active company to review valuation.'))
+
+        rows = self.template_id.snapshot['rows']
+        updates, invalid = [], {}
+        for line in self.line_ids:
+            row = rows[line.snapshot_row_id or str(line.stock_line_id)]
+            product = self.env['product.product'].browse(row['identity']['product_id'])
+            if product.uom_id.is_zero(line.historical_adjustment):
+                continue
+            try:
+                quant, count = self.template_id._check_live(row, line.counts)
+                if (quant != line.quant_id or quant.inventory_quantity_set
+                        or product.uom_id.compare(quant.quantity, line.on_hand)
+                        or product.uom_id.compare(count, line.new_count)):
+                    raise UserError(_('Stock, packaging or a pending count changed. Upload again to refresh the preview.'))
+                updates.append((line, row, quant, line.projected_on_hand))
+            except UserError as error:
+                invalid[line.id] = self._valuation_line(product, str(error))
+
+        effective_date = self.cutoff - timedelta(seconds=1)
+        if updates:
+            balances = self._historical_balances([row['identity'] for line, row, quant, target in updates], self.cutoff)
+            valid = []
+            for line, row, quant, target in updates:
+                product = self.env['product.product'].browse(row['identity']['product_id'])
+                if not math.isclose(balances[self._stock_key(row['identity'])], line.cutoff_on_hand, rel_tol=0, abs_tol=1e-9):
+                    invalid[line.id] = self._valuation_line(product, _('Cutoff stock changed. Upload again to refresh the preview.'))
+                elif product.uom_id.compare(target, 0) < 0 or (
+                    product.tracking == 'serial' and product.uom_id.compare(target, 1) > 0
+                ):
+                    invalid[line.id] = self._valuation_line(product, _('Projected current stock is invalid for this inventory line.'))
+                else:
+                    valid.append((line, row, quant, target))
+            updates = valid
+        plans, results = self._historical_valuation_plan(updates, effective_date)
+        results.update(invalid)
+        for line in self.line_ids.browse(results):
+            internal(line).write(results[line.id])
+        internal(self).write({
+            'valuation_signature': self._valuation_digest(plans, results),
+            'valuation_reviewed_at': fields.Datetime.now(),
+        })
+        return {
+            'type': 'ir.actions.act_window', 'name': _('Historical Valuation Review'),
+            'res_model': 'tha.inventory.count.import.line',
+            'views': [(self.env.ref('tha_stock_packaging_inventory_import.inventory_count_valuation_review_list').id, 'list')],
+            'domain': [('id', 'in', list(results))],
+        }
+
+    def _valuation_line(self, product, blocker=False, **values):
+        return {
+            'internal_reference': product.default_code or '',
+            'valuation_cutoff_qty': 0,
+            'valuation_cutoff_value': 0,
+            'valuation_unit_cost': 0,
+            'valuation_cost_source': False,
+            'valuation_projected_cutoff': 0,
+            'valuation_projected_current': 0,
+            'valuation_blocker': blocker,
+            **values,
+        }
+
+    def _valuation_digest(self, plans, reviews):
+        payload = json.dumps((plans, reviews), sort_keys=True, separators=(',', ':'), allow_nan=False)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def _historical_valuation_plan(self, updates, effective_date):
+        company = self.company_id
+        global_blocker = False
+        if (company.partner_id.tz or 'UTC') != self.cutoff_timezone:
+            global_blocker = _('The company timezone changed. Upload again to review the cutoff.')
+        elif any(company[field] and self.count_date <= company[field] for field in
+                 ('fiscalyear_lock_date', 'hard_lock_date') if field in company._fields):
+            global_blocker = _('The count date is in a closed accounting period.')
+        if global_blocker and not updates:
+            raise UserError(global_blocker)
+
+        grouped = defaultdict(list)
+        for line, row, quant, target in updates:
+            grouped[row['identity']['product_id']].append((line, row, quant, target))
+        plans, reviews = {}, {}
+        for product_id, entries in grouped.items():
+            product = self.env['product.product'].sudo().with_company(company).browse(product_id)
+            plan, review = self._plan_product_valuation(product, entries, effective_date, global_blocker)
+            if plan:
+                plans[product_id] = plan
+            for line, row, quant, target in entries:
+                reviews[line.id] = dict(review)
+        return plans, reviews
+
+    def _plan_product_valuation(self, product, entries, cutoff, global_blocker):
+        company = self.company_id
+        currency = company.currency_id
+        review = self._valuation_line(product, global_blocker)
+        if global_blocker:
+            return None, review
+        if 'valuation' not in product._fields:
+            review['valuation_cost_source'] = _('Stock accounting is not installed.')
+            return None, review
+
+        locations = self.env['stock.location'].browse([row['identity']['location_id'] for line, row, quant, target in entries])
+        if product.valuation == 'real_time' and (locations.valuation_account_id or product.property_stock_inventory.valuation_account_id):
+            review['valuation_blocker'] = _('%s: the correction can generate accounting entries before the move is dated.', product.display_name)
+            return None, review
+        if product.cost_method not in ('average', 'standard') or product.lot_valuated:
+            review['valuation_blocker'] = _('%s: this costing configuration is unsupported for historical apply.', product.display_name)
+            return None, review
+
+        moves = self._valued_moves(product)
+        before = moves.filtered(lambda move: move.date <= cutoff)
+        later = moves - before
+        cutoff_qty = sum(self._valued_delta(move) for move in before)
+        deltas = [line.historical_adjustment for line, row, quant, target in entries]
+        corrected_qty = cutoff_qty + sum(deltas)
+        uom = product.uom_id
+        if product.cost_method == 'standard':
+            cost = product._get_standard_price_at_date(cutoff)
+            cutoff_value = cutoff_qty * cost
+            source = _('Standard cost at cutoff')
+        else:
+            cost, cutoff_value = product._run_avco(at_date=cutoff)
+            source = _('AVCO at cutoff')
+        review.update(valuation_cutoff_qty=cutoff_qty, valuation_cutoff_value=cutoff_value)
+
+        reason = False
+        if uom.compare(corrected_qty, 0) < 0:
+            reason = _('The corrected company-wide cutoff stock would remain negative.')
+        elif (uom.is_zero(cutoff_qty) and not currency.is_zero(cutoff_value)
+              or (cutoff_qty * cutoff_value < 0 and not currency.is_zero(cutoff_value))
+              or (product.cost_method == 'average' and not currency.is_zero(cutoff_value)
+                  and (cost <= 0 or currency.compare_amounts(cutoff_qty * cost, cutoff_value)))):
+            reason = _('Company cutoff quantity and valuation disagree. Reconcile the dated stock history.')
+        elif product.cost_method == 'standard' and not math.isclose(cost, product.standard_price, rel_tol=1e-9, abs_tol=1e-9):
+            reason = _('Standard cost changed since the cutoff.')
+        elif product.cost_method == 'average' and any(delta < 0 for delta in deltas) and cutoff_qty <= 0:
+            reason = _('A decrease requires positive company stock at the cutoff.')
+        elif product.cost_method == 'average' and (uom.is_zero(cutoff_qty) or currency.is_zero(cutoff_value)):
+            cost, source, reason = self._resolve_cutoff_cost(product, entries, before, cutoff, cutoff_qty, corrected_qty)
+
+        review.update(valuation_unit_cost=cost, valuation_cost_source=source)
+        if reason:
+            review['valuation_blocker'] = _('%(product)s: %(reason)s', product=product.display_name, reason=reason)
+            return None, review
+
+        corrections = [currency.round(delta * cost) for delta in deltas]
+        if uom.is_zero(corrected_qty):
+            projected_cutoff = 0
+        elif cutoff_qty < 0:
+            if len(deltas) != 1 or deltas[0] <= 0:
+                review['valuation_blocker'] = _('%s: the negative cutoff must be cleared by one positive correction.', product.display_name)
+                return None, review
+            projected_cutoff = corrected_qty * corrections[0] / deltas[0]
+        else:
+            projected_cutoff = cutoff_value + sum(corrections)
+        review['valuation_projected_cutoff'] = projected_cutoff
+
+        resets = self.env['product.value'].sudo().search_count([
+            ('company_id', '=', company.id), ('product_id', '=', product.id),
+            ('move_id', '=', False), ('date', '>', cutoff),
+        ], limit=1)
+        if resets:
+            reason = _('A later manual cost reset requires separate valuation review.')
+        else:
+            current_qty, current_value, reason = self._replay_valued_moves(
+                product, later, corrected_qty, projected_cutoff, cost,
+            )
+            review['valuation_projected_current'] = current_value
+        if reason:
+            review['valuation_blocker'] = _('%(product)s: %(reason)s', product=product.display_name, reason=reason)
+            return None, review
+
+        return {
+            'method': product.cost_method, 'cost': cost, 'cutoff_qty': corrected_qty,
+            'cutoff_value': projected_cutoff, 'current_qty': current_qty, 'current_value': current_value,
+            'corrections': [[line.id, delta, value] for (line, row, quant, target), delta, value in zip(entries, deltas, corrections)],
+            'later_moves': [[move.id, str(move.date), self._valued_delta(move), move.value] for move in later],
+        }, review
+
+    def _valued_moves(self, product):
+        company = self.company_id
+        return self.env['stock.move'].sudo().search([
+            ('company_id', '=', company.id), ('product_id', '=', product.id), ('state', '=', 'done'),
+            '|', '|', ('is_in', '=', True), ('is_out', '=', True), ('is_dropship', '=', True),
+        ], order='date, id')
+
+    def _valued_delta(self, move):
+        return (int(move.is_in) - int(move.is_out)) * move._get_valued_qty()
+
+    def _resolve_cutoff_cost(self, product, entries, before, cutoff, cutoff_qty, corrected_qty):
+        if product.uom_id.is_zero(corrected_qty):
+            return 0, _('No stock or value remains at the cutoff'), False
+        approvals = [line for line, row, quant, target in entries if line.approved_cost_by]
+        if approvals:
+            approved = approvals[0]
+            if any(line.approved_cutoff_cost != approved.approved_cutoff_cost for line in approvals):
+                return 0, False, _('The approved unit costs for this product disagree.')
+            return approved.approved_cutoff_cost, _(
+                'Approved cutoff cost by %(user)s, evidence %(reference)s',
+                user=approved.approved_cost_by.name, reference=approved.approved_cost_reference,
+            ), False
+        reset = self.env['product.value'].sudo().search([
+            ('company_id', '=', self.company_id.id), ('product_id', '=', product.id),
+            ('move_id', '=', False), ('lot_id', '=', False), ('date', '<=', cutoff),
+        ], order='date desc, id desc', limit=1)
+        receipt = before.filtered(lambda move: (
+            move.is_in and not move.is_out and move.location_id.usage == 'supplier'
+            and move._get_valued_qty() > 0
+        ))[-1:]
+        if reset and (not receipt or reset.date >= receipt.date) and reset.value > 0:
+            return reset.value, _('Dated product cost record #%s', reset.id), False
+        if receipt and (not reset or receipt.date > reset.date) and receipt.value > 0:
+            return receipt.value / receipt._get_valued_qty(), _('Dated receipt %s', receipt.reference), False
+        return 0, False, _('No reliable cutoff cost was found. Enter an approved cutoff unit cost and its evidence.')
+
+    def _replay_valued_moves(self, product, moves, quantity, value, cost):
+        currency = self.company_id.currency_id
+        for move in moves:
+            if move.is_dropship or (move.is_in and move.is_out):
+                return quantity, value, _('Later move %s has a valuation direction that requires separate review.', move.reference)
+            delta = self._valued_delta(move)
+            if not delta:
+                continue
+            if delta > 0:
+                value += move.value
+            else:
+                unit_cost = cost if product.cost_method == 'standard' else (value / quantity if quantity else 0)
+                expected = -delta * unit_cost
+                if product.uom_id.compare(quantity + delta, 0) < 0 or currency.compare_amounts(move.value, expected):
+                    return quantity, value, _('Later outgoing move %s would require a cost or journal correction.', move.reference)
+                value -= expected
+            quantity += delta
+            if product.uom_id.is_zero(quantity):
+                value = 0
+        return quantity, value, False
+
+    def _apply_valuation_plan(self, moves, plans, cutoff):
+        currency = self.company_id.currency_id
+        for product_id, plan in plans.items():
+            corrections = moves.sudo().filtered(lambda move: move.product_id.id == product_id)
+            if corrections.account_move_id or (
+                'analytic_account_line_ids' in corrections._fields and corrections.analytic_account_line_ids
+            ):
+                raise UserError(_('A correction generated accounting or analytic entries. The batch was rolled back.'))
+            reviews = {line_id: (delta, amount) for line_id, delta, amount in plan['corrections']}
+            adjusted = set()
+            manual_values = []
+            for move in corrections:
+                move_line = move.move_line_ids
+                if len(move_line) != 1 or not move.is_valued or (move.is_in == move.is_out):
+                    raise UserError(_('Odoo generated an unexpected valued adjustment. The batch was rolled back.'))
+                quant = self.line_ids.browse(list(reviews)).filtered(lambda line: (
+                    line.quant_id.location_id == (move_line.location_dest_id if move.is_in else move_line.location_id)
+                    and line.quant_id.lot_id == move_line.lot_id
+                    and line.quant_id.owner_id == move_line.owner_id
+                    and line.quant_id.package_id == (move_line.result_package_id if move.is_in else move_line.package_id)
+                ))
+                if len(quant) != 1 or quant.id in adjusted:
+                    raise UserError(_('Odoo did not match the reviewed inventory line. The batch was rolled back.'))
+                delta, amount = reviews[quant.id]
+                if move.product_id.uom_id.compare(self._valued_delta(move), delta):
+                    raise UserError(_('Odoo posted a different valued quantity. The batch was rolled back.'))
+                adjusted.add(quant.id)
+                if plan['method'] == 'average':
+                    manual_values.append({
+                        'move_id': move.id, 'company_id': self.company_id.id, 'date': cutoff,
+                        'value': abs(amount), 'description': _('Historical packaging count %s at cutoff cost', self.name),
+                    })
+                elif currency.compare_amounts(move.value, abs(amount)):
+                    raise UserError(_('Odoo posted a different standard-cost value. The batch was rolled back.'))
+            if adjusted != set(reviews):
+                raise UserError(_('An adjustment was missing. The batch was rolled back.'))
+            product = corrections.product_id.with_company(self.company_id)
+            if manual_values:
+                self.env['product.value'].sudo().create(manual_values)
+                for values in manual_values:
+                    move = corrections.browse(values['move_id'])
+                    # Native move-specific values drive inbound valuation. For outbound
+                    # adjustments native computes COGS from current cost, so set only
+                    # this newly created move to the reviewed historical amount.
+                    if move.is_out:
+                        move.value = values['value']
+                    if currency.compare_amounts(move.value, values['value']):
+                        raise UserError(_('Odoo posted a different adjustment value. The batch was rolled back.'))
+                product._update_standard_price()
+                cutoff_value = product._run_avco(at_date=cutoff)[1]
+                current_value = product._run_avco()[1]
+                if (currency.compare_amounts(cutoff_value, plan['cutoff_value'])
+                        or currency.compare_amounts(current_value, plan['current_value'])):
+                    raise UserError(_(
+                        '%(product)s did not reconcile. Cutoff %(cutoff)s, expected %(expected_cutoff)s. '
+                        'Current %(current)s, expected %(expected_current)s. The batch was rolled back.',
+                        product=product.display_name, cutoff=cutoff_value, expected_cutoff=plan['cutoff_value'],
+                        current=current_value, expected_current=plan['current_value'],
+                    ))
+            current_moves = self._valued_moves(product)
+            cutoff_moves = current_moves.filtered(lambda move: move.date <= cutoff)
+            if (product.uom_id.compare(sum(self._valued_delta(move) for move in cutoff_moves), plan['cutoff_qty'])
+                    or product.uom_id.compare(sum(self._valued_delta(move) for move in current_moves), plan['current_qty'])):
+                raise UserError(_('Company valuation quantities changed. The batch was rolled back.'))
+            later_moves = current_moves - cutoff_moves
+            if later_moves.ids != [move[0] for move in plan['later_moves']]:
+                raise UserError(_('The later valuation timeline changed. The batch was rolled back.'))
+            for move, (move_id, date, delta, value) in zip(later_moves, plan['later_moves']):
+                if (str(move.date) != date or product.uom_id.compare(self._valued_delta(move), delta)
+                        or currency.compare_amounts(move.value, value)):
+                    raise UserError(_('A later stock move changed. The batch was rolled back.'))
