@@ -4,9 +4,11 @@ import logging
 import math
 from collections import defaultdict
 from datetime import timedelta
+import pytz
 
 from odoo import _, fields, models
 from odoo.exceptions import UserError
+from odoo.tools import date_utils
 
 from .common import internal, require_manager
 
@@ -81,6 +83,8 @@ class InventoryCountValuation(models.Model):
             'valuation_cost_source': False,
             'valuation_projected_cutoff': 0,
             'valuation_projected_current': 0,
+            'valuation_reporting_at': False,
+            'valuation_projected_operational': 0,
             'valuation_blocker': blocker,
             **values,
         }
@@ -205,6 +209,15 @@ class InventoryCountValuation(models.Model):
         else:
             projected_cutoff = cutoff_value + sum(corrections)
         review['valuation_projected_cutoff'] = projected_cutoff
+        # Match the primary report's company-local end of month. Anchor the
+        # date to the reviewed timeline so a retry does not depend on wall time.
+        timezone = pytz.timezone(self.cutoff_timezone)
+        latest = later[-1].date if later else cutoff
+        local_latest = pytz.UTC.localize(latest).astimezone(timezone)
+        next_month = date_utils.start_of(date_utils.add(local_latest, months=1), 'month')
+        reporting_at = (timezone.localize(next_month.replace(tzinfo=None))
+                        .astimezone(pytz.UTC).replace(tzinfo=None) - timedelta(seconds=1))
+        review['valuation_reporting_at'] = fields.Datetime.to_string(reporting_at)
 
         resets = self.env['product.value'].sudo().search_count([
             ('company_id', '=', company.id), ('product_id', '=', product.id),
@@ -213,10 +226,11 @@ class InventoryCountValuation(models.Model):
         if resets:
             reason = _('A later manual cost reset requires separate valuation review.')
         else:
-            current_qty, current_value, reason = self._replay_valued_moves(
+            current_qty, expected_reporting_value, reason = self._replay_valued_moves(
                 product, later, corrected_qty, projected_cutoff, cost,
+                reporting_at=reporting_at if product.cost_method == 'average' else None,
             )
-            review['valuation_projected_current'] = current_value
+            review['valuation_projected_current'] = expected_reporting_value
         if reason:
             review['valuation_blocker'] = _('%(product)s: %(reason)s', product=product.display_name, reason=reason)
             return None, review
@@ -227,22 +241,32 @@ class InventoryCountValuation(models.Model):
         # correction at the cutoff is linear on both bases. A later issue,
         # negative opening or reset can change the weighted cost of that delta.
         stored_baseline = None
+        operational_qty, expected_operational_value, operational_blocker = self._replay_valued_moves(
+            product, later, corrected_qty, projected_cutoff, cost,
+        )
         if (product.cost_method == 'average' and uom.compare(cutoff_qty, 0) > 0
                 and (all(delta > 0 for delta in deltas) or all(delta < 0 for delta in deltas))
                 and all(move.is_in and not move.is_out and not move.is_dropship
                         for move in later)):
-            _, stored_baseline = product._run_avco()
+            stored_baseline = product._run_avco()[1]
             if deltas[0] < 0:
                 later_value = sum(move.value for move in later)
                 stored_cutoff_cost = (stored_baseline - later_value) / cutoff_qty
-                current_value = stored_baseline + sum(deltas) * stored_cutoff_cost
+                expected_operational_value = stored_baseline + sum(deltas) * stored_cutoff_cost
             else:
-                current_value = stored_baseline + sum(corrections)
-            review['valuation_projected_current'] = current_value
+                expected_operational_value = stored_baseline + sum(corrections)
+        if operational_blocker:
+            review['valuation_blocker'] = operational_blocker
+            return None, review
+        if product.cost_method == 'average':
+            review['valuation_projected_operational'] = expected_operational_value
 
         return {
             'method': product.cost_method, 'cost': cost, 'cutoff_qty': corrected_qty,
-            'cutoff_value': projected_cutoff, 'current_qty': current_qty, 'current_value': current_value,
+            'cutoff_value': projected_cutoff, 'current_qty': current_qty,
+            'reporting_at': fields.Datetime.to_string(reporting_at),
+            'expected_reporting_value': expected_reporting_value,
+            'expected_operational_value': expected_operational_value,
             'stored_baseline': stored_baseline,
             'corrections': [[line.id, delta, value] for (line, row, quant, target), delta, value in zip(entries, deltas, corrections)],
             'later_moves': [[move.id, str(move.date), self._valued_delta(move), move.value] for move in later],
@@ -291,7 +315,7 @@ class InventoryCountValuation(models.Model):
                         reference=receipt.reference, date=receipt.date), False
         return 0, False, _('No reliable cutoff cost was found. Enter an approved cutoff unit cost and its evidence.')
 
-    def _replay_valued_moves(self, product, moves, quantity, value, cost):
+    def _replay_valued_moves(self, product, moves, quantity, value, cost, reporting_at=None):
         currency = self.company_id.currency_id
         for move in moves:
             if move.is_dropship or (move.is_in and move.is_out):
@@ -300,7 +324,7 @@ class InventoryCountValuation(models.Model):
             if not delta:
                 continue
             if delta > 0:
-                value += move.value
+                value += move._get_value(at_date=reporting_at) if reporting_at else move.value
             else:
                 unit_cost = cost if product.cost_method == 'standard' else (value / quantity if quantity else 0)
                 expected = -delta * unit_cost
@@ -362,15 +386,18 @@ class InventoryCountValuation(models.Model):
                         raise UserError(_('Odoo posted a different adjustment value. The batch was rolled back.'))
                 product._update_standard_price()
                 cutoff_value = product._run_avco(at_date=cutoff)[1]
-                current_value = product._run_avco()[1]
+                reporting_at = fields.Datetime.to_datetime(plan['reporting_at'])
+                actual_reporting_value = product._run_avco(at_date=reporting_at)[1]
+                actual_operational_value = product._run_avco()[1]
                 if _logger.isEnabledFor(logging.DEBUG):
                     for move in self._valued_moves(product):
                         _logger.debug(
                             "Historical valuation batch=%s company=%s product=%s move=%s "
-                            "reference=%s date=%s delta=%s stored=%s dated_cutoff=%s",
+                                "reference=%s date=%s delta=%s stored=%s dated_cutoff=%s dated_reporting=%s",
                             self.id, self.company_id.id, product_id, move.id,
                             move.reference, move.date, self._valued_delta(move), move.value,
                             move._get_value(at_date=cutoff) if move.is_in and move.date <= cutoff else None,
+                                move._get_value(at_date=reporting_at) if move.is_in else None,
                         )
                 # Odoo's AVCO replay uses unrounded float arithmetic for move
                 # layers. Compare using a small absolute tolerance for binary
@@ -378,18 +405,29 @@ class InventoryCountValuation(models.Model):
                 # guard against a real monetary discrepancy.
                 tolerance = min(currency.rounding / 2, 0.005)
                 if (not math.isclose(cutoff_value, plan['cutoff_value'], rel_tol=0, abs_tol=tolerance)
-                        or not math.isclose(current_value, plan['current_value'], rel_tol=0, abs_tol=tolerance)):
+                        or not math.isclose(actual_reporting_value, plan['expected_reporting_value'],
+                                            rel_tol=0, abs_tol=tolerance)
+                        or not math.isclose(actual_operational_value, plan['expected_operational_value'],
+                                            rel_tol=0, abs_tol=tolerance)):
                     _logger.warning(
                         "Historical valuation mismatch batch=%s company=%s product=%s "
-                        "stored baseline=%s cutoff actual=%s expected=%s current actual=%s expected=%s",
+                        "stored baseline=%s dated cutoff actual=%s expected=%s "
+                        "dated reporting at %s actual=%s expected=%s undated operational actual=%s expected=%s",
                         self.id, self.company_id.id, product_id, plan['stored_baseline'],
-                        cutoff_value, plan['cutoff_value'], current_value, plan['current_value'],
+                        cutoff_value, plan['cutoff_value'], reporting_at,
+                        actual_reporting_value, plan['expected_reporting_value'],
+                        actual_operational_value, plan['expected_operational_value'],
                     )
                     raise UserError(_(
                         '%(product)s did not reconcile. Cutoff %(cutoff)s, expected %(expected_cutoff)s. '
-                        'Current %(current)s, expected %(expected_current)s. The batch was rolled back.',
+                        'Dated reporting (%(reporting_at)s): %(reporting)s, expected %(expected_reporting)s. '
+                        'Undated operational: %(operational)s, expected %(expected_operational)s. '
+                        'The batch was rolled back.',
                         product=product.display_name, cutoff=cutoff_value, expected_cutoff=plan['cutoff_value'],
-                        current=current_value, expected_current=plan['current_value'],
+                        reporting_at=reporting_at, reporting=actual_reporting_value,
+                        expected_reporting=plan['expected_reporting_value'],
+                        operational=actual_operational_value,
+                        expected_operational=plan['expected_operational_value'],
                     ))
             current_moves = self._valued_moves(product)
             cutoff_moves = current_moves.filtered(lambda move: move.date <= cutoff)

@@ -88,6 +88,14 @@ supporting reference when dated evidence is missing. Explicitly select
 **Approve Documented Zero Cost** when the supporting evidence confirms zero.
 After approving a cost, return to the batch and run **Review Valuation** again.
 
+The review shows the dated count cutoff and the dated reporting value through
+the end of the month containing the last subsequent valued move, or the count
+month when there are no later valued moves. These dates use the company
+timezone. Compare the primary Stock Valuation Report with the same end date
+and timezone. The separately labeled undated operational value is checked
+against Odoo's live AVCO and can differ because live replay uses stored
+incoming move values.
+
 Apply rechecks the review against live stock and valuation. Eligible AVCO
 corrections use the reviewed cutoff cost, including exact-zero deficit
 corrections and decreases from positive stock. Subsequent receipts keep their

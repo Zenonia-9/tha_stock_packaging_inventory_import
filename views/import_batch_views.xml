@@ -124,7 +124,9 @@
                 <field name="valuation_unit_cost"/>
                 <field name="valuation_cost_source"/>
                 <field name="valuation_projected_cutoff"/>
+                <field name="valuation_reporting_at"/>
                 <field name="valuation_projected_current"/>
+                <field name="valuation_projected_operational"/>
                 <field name="valuation_blocker"/>
                 <field name="approved_cutoff_cost"/>
                 <field name="approved_cost_reference"/>
