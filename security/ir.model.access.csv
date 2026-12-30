@@ -7,3 +7,5 @@ access_count_download_manager,Packaging count download manager,model_tha_invento
 access_count_evidence_stock,Historical evidence inventory administrator,model_tha_inventory_count_evidence,stock.group_stock_manager,1,1,1,0
 access_count_evidence_finance,Historical evidence accounting administrator,model_tha_inventory_count_evidence,account.group_account_manager,1,1,0,0
 access_count_import_finance,Historical batch accounting review,model_tha_inventory_count_import,account.group_account_manager,1,0,0,0
+access_count_resolution_stock,Historical resolution inventory administrator,model_tha_inventory_count_resolution,stock.group_stock_manager,1,1,1,0
+access_count_resolution_finance,Historical resolution accounting administrator,model_tha_inventory_count_resolution,account.group_account_manager,1,1,0,0

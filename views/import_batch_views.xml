@@ -26,8 +26,10 @@
                             invisible="state != 'preview' or count_mode == 'historical'" confirm="Replace the existing counted quantities with these totals? Stock adjustments will still require the normal Apply action."/>
                     <button name="action_review_valuation" type="object" string="Review Valuation"
                             groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"/>
-                    <button name="action_resolve_valuation_blockers" type="object" string="Resolve Valuation Blockers"
-                            groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"/>
+                    <button name="action_open_resolution" type="object" string="Resolve Valuation Blockers"
+                            groups="stock.group_stock_manager"
+                            invisible="state != 'preview' or count_mode != 'historical' or not valuation_issue_count"/>
+                    <field name="valuation_issue_count" invisible="1"/>
                     <button name="action_apply_historical" type="object" string="Apply Historical Count" class="btn-primary"
                             groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"
                             confirm="Apply the reviewed stock adjustments at the historical cutoff?"/>
@@ -44,11 +46,7 @@
                             <field name="company_id"/>
                             <field name="count_mode"/>
                             <field name="count_date" invisible="count_mode != 'historical'"/>
-                            <field name="cutoff_timezone" invisible="count_mode != 'historical'"/>
                             <field name="valuation_reviewed_at" invisible="count_mode != 'historical'"/>
-                            <field name="valuation_stability_filename" invisible="1"/>
-                            <field name="valuation_stability_report" filename="valuation_stability_filename"
-                                   invisible="count_mode != 'historical' or not valuation_stability_report"/>
                             <field name="line_count"/>
                             <field name="file_data" filename="filename"/>
                             <field name="filename" invisible="1"/>
@@ -107,6 +105,16 @@
                             <field name="count_details"/>
                         </form>
                     </field>
+                    <notebook invisible="count_mode != 'historical'">
+                        <page string="Advanced Details">
+                            <group>
+                                <field name="cutoff_timezone"/>
+                                <field name="valuation_stability_filename" invisible="1"/>
+                                <field name="valuation_stability_report" filename="valuation_stability_filename"
+                                       invisible="not valuation_stability_report"/>
+                            </group>
+                        </page>
+                    </notebook>
                 </sheet>
             </form>
         </field>
@@ -131,7 +139,7 @@
                 <field name="valuation_projected_cutoff"/>
                 <field name="valuation_reporting_at"/>
                 <field name="valuation_projected_current"/>
-                <field name="valuation_projected_operational"/>
+                <field name="valuation_projected_operational" optional="hide"/>
                 <field name="valuation_blocker"/>
                 <field name="approved_cutoff_cost"/>
                 <field name="approved_cost_reference"/>

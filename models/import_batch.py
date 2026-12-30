@@ -42,6 +42,14 @@ class InventoryCountImport(models.Model):
     valuation_reviewed_at = fields.Datetime(readonly=True, copy=False)
     valuation_stability_report = fields.Binary(string='Valuation Stability CSV', readonly=True, copy=False)
     valuation_stability_rows = fields.Json(readonly=True, copy=False)
+    valuation_issue_count = fields.Integer(compute='_compute_valuation_issue_count')
+
+    @api.depends('valuation_stability_rows')
+    def _compute_valuation_issue_count(self):
+        for batch in self:
+            batch.valuation_issue_count = len({
+                row[3] for row in batch.valuation_stability_rows or [] if row[-1] != 'Stable'
+            })
     valuation_stability_filename = fields.Char(default='valuation-stability.csv', readonly=True)
 
     @api.depends('line_ids')

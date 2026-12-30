@@ -27,14 +27,15 @@
                 <header>
                     <button name="action_open_move" type="object" string="Open Stock Move"/>
                     <button name="action_preview_impact" type="object" string="Preview Financial Impact"
-                            invisible="state != 'draft'"/>
+                            invisible="state != 'draft' or resolution_id"/>
                     <button name="action_authorize_closed_impact" type="object" string="Authorize Closed Period Change"
-                            groups="account.group_account_manager" invisible="state != 'draft' or not impact"
+                            groups="account.group_account_manager" invisible="state != 'draft' or not impact or resolution_id"
                             confirm="Confirm that Finance authorizes the displayed changes to closed valuations. A different Accounting administrator must approve the evidence."/>
                     <button name="action_approve" type="object" string="Approve Evidence" class="btn-primary"
-                            groups="account.group_account_manager" invisible="state != 'draft' or not impact"
+                            groups="account.group_account_manager" invisible="state != 'draft' or not impact or resolution_id"
                             confirm="Approve this documented cost for dated replay of this stock move?"/>
                     <field name="state" widget="statusbar"/>
+                    <field name="resolution_id" invisible="1"/>
                 </header>
                 <sheet>
                     <group>
@@ -65,6 +66,7 @@
                         </group>
                     </group>
                     <group string="Finance Evidence">
+                        <field name="suggested_cost"/>
                         <field name="unit_cost" readonly="state != 'draft'"/>
                         <field name="approved_total"/>
                         <field name="document_name" invisible="1"/>
@@ -88,5 +90,85 @@
               groups="stock.group_stock_manager"/>
     <menuitem id="valuation_evidence_finance_menu" name="Historical Valuation Evidence"
               parent="account.menu_finance" action="valuation_evidence_action"
+              groups="account.group_account_manager"/>
+
+    <record id="valuation_resolution_list" model="ir.ui.view">
+        <field name="name">tha.inventory.count.resolution.list</field>
+        <field name="model">tha.inventory.count.resolution</field>
+        <field name="arch" type="xml">
+            <list create="0" delete="0">
+                <field name="batch_id"/>
+                <field name="company_id"/>
+                <field name="pending_count"/>
+                <field name="requires_finance"/>
+            </list>
+        </field>
+    </record>
+    <record id="valuation_resolution_form" model="ir.ui.view">
+        <field name="name">tha.inventory.count.resolution.form</field>
+        <field name="model">tha.inventory.count.resolution</field>
+        <field name="arch" type="xml">
+            <form create="0" delete="0">
+                <header>
+                    <button name="action_preview_all" type="object" string="Preview All" invisible="not pending_count"/>
+                    <button name="action_confirm_all" type="object" string="Confirm All" class="btn-primary"
+                            groups="stock.group_stock_manager,!account.group_account_manager"
+                            invisible="not pending_count or not preview_summary or requires_finance"/>
+                    <button name="action_confirm_all" type="object" string="Confirm All" class="btn-primary"
+                            groups="account.group_account_manager"
+                            invisible="not pending_count or not preview_summary"
+                            confirm="Confirm these costs together using the current preview?"/>
+                    <button name="action_authorize_all" type="object" string="Authorize Closed Period Change"
+                            groups="account.group_account_manager"
+                            invisible="not pending_count or not preview_summary or not changes_closed"
+                            confirm="Authorize the displayed closed valuation changes? A different Accounting administrator must confirm them."/>
+                </header>
+                <sheet>
+                    <group>
+                        <field name="batch_id" readonly="1"/>
+                        <field name="company_id"/>
+                        <field name="pending_count" string="Costs to Confirm"/>
+                        <field name="requires_finance" invisible="1"/>
+                        <field name="changes_closed" invisible="1"/>
+                        <field name="archive_locked" invisible="1"/>
+                    </group>
+                    <p invisible="not pending_count">Suggested costs aim to keep existing stock values the same. Preview All checks them together before confirmation.</p>
+                    <p invisible="pending_count">There are no costs waiting for confirmation. Return to the count and follow any remaining review messages.</p>
+                    <field name="evidence_ids">
+                        <list editable="bottom" open_form_view="1" create="0" delete="0">
+                            <field name="product_id"/>
+                            <field name="move_id"/>
+                            <field name="move_date"/>
+                            <field name="suggested_cost"/>
+                            <field name="unit_cost" string="Cost to Confirm" readonly="state != 'draft'"/>
+                            <field name="original_value"/>
+                            <field name="currency_id" column_invisible="True"/>
+                            <field name="state"/>
+                        </list>
+                    </field>
+                    <group string="Financial Preview" invisible="not preview_summary">
+                        <field name="preview_summary" nolabel="1"/>
+                    </group>
+                    <notebook>
+                        <page string="Advanced Details">
+                            <group>
+                                <field name="document_name" invisible="1"/>
+                                <field name="document" filename="document_name" readonly="archive_locked"/>
+                                <field name="authorized_by"/>
+                                <field name="authorized_at"/>
+                            </group>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        </field>
+    </record>
+    <record id="valuation_resolution_action" model="ir.actions.act_window">
+        <field name="name">Inventory Valuation Issues</field>
+        <field name="res_model">tha.inventory.count.resolution</field>
+        <field name="view_mode">list,form</field>
+    </record>
+    <menuitem id="valuation_resolution_finance_menu" name="Inventory Valuation Issues"
+              parent="account.menu_finance" action="valuation_resolution_action"
               groups="account.group_account_manager"/>
 </odoo>

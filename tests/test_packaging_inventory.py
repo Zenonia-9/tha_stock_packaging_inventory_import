@@ -268,6 +268,60 @@ class TestPackagingInventory(TransactionCase):
         self.assertAlmostEqual(receipt.value, 1164008.20, places=2)
         self.assertAlmostEqual(product._run_avco()[1], receipt.value / 2, places=2)
 
+    def test_bulk_resolution_replays_together_and_reuses_confirmed_costs(self):
+        product, first, quant = self._mutable_inventory_receipt_fixture(10, 10, 110)
+        second = self._done_count_move(product, product.property_stock_inventory, self.location,
+                                       10, first.date + timedelta(seconds=1))
+        second.value = 110
+        product.with_context(disable_auto_revaluation=True).standard_price = 10
+        batch = self._historical_preview(quant, 15, '2024-11-30')
+        wizard = self.env['tha.inventory.count.resolution'].search([('batch_id', '=', batch.id)])
+        self.assertEqual(wizard.pending_count, 2)
+        self.assertEqual(set(wizard.evidence_ids.mapped('suggested_cost')), {10})
+        self.assertFalse(wizard.document)
+        self.assertEqual(batch.action_open_resolution()['res_id'], wizard.id)
+        self.assertFalse(wizard.requires_finance)
+        vals = {'evidence_ids': [Command.update(record.id, {'unit_cost': 10.01})
+                                 for record in wizard.evidence_ids]}
+        wizard.write(vals)
+        wizard.action_preview_all()
+        self.assertTrue(wizard.changes_closed)
+        october = next(row for row in wizard.preview_data['totals'] if row[0] == '2024-10-31')
+        self.assertAlmostEqual(october[2], 0.20, places=2)
+        manager = self.env['res.users'].create({
+            'name': 'Inventory Batch Resolver', 'login': 'inventory.batch.resolver',
+            'group_ids': [Command.set([self.env.ref('stock.group_stock_manager').id])],
+        })
+        with self.assertRaises(AccessError):
+            wizard.with_user(manager).action_confirm_all()
+        wizard.write({'evidence_ids': [Command.update(record.id, {'unit_cost': 10})
+                                       for record in wizard.evidence_ids]})
+        wizard.action_preview_all()
+        wizard.with_user(manager).action_confirm_all()
+        self.assertEqual(set(wizard.evidence_ids.mapped('state')), {'approved'})
+        self.assertTrue(batch.valuation_signature)
+        self.assertFalse(batch.line_ids.valuation_blocker)
+        self.assertEqual((first.value, second.value), (110, 110))
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 15)
+
+        december = self._historical_preview(quant, 16, '2024-12-31')
+        self.assertFalse(december.line_ids.valuation_blocker)
+        december.action_apply_historical()
+        incoming = december.move_ids
+        self.assertTrue(incoming.is_in)
+        values = self.env['product.value'].search([('move_id', '=', incoming.id)])
+        self.assertEqual(values.date, incoming.date)
+        self.assertAlmostEqual(values.value, 10)
+        product.with_context(disable_auto_revaluation=True).standard_price = 12
+        self.assertAlmostEqual(incoming._get_value(at_date=incoming.date), 10)
+        january = self._historical_preview(quant, 17, '2025-01-31')
+        self.assertFalse(january.line_ids.valuation_blocker)
+        self.assertFalse(january.valuation_issue_count)
+        self.assertFalse(self.env['tha.inventory.count.resolution'].search([
+            ('batch_id', 'in', [december.id, january.id]),
+        ]))
+
     def test_historical_albumin_preview_apply_and_audit(self):
         quant, receipt, later = self._historical_fixture()
         move_count = self.env['stock.move'].search_count([])

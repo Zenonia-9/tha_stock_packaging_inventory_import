@@ -22,8 +22,11 @@ class InventoryCountValuation(models.Model):
     _inherit = 'tha.inventory.count.import'
 
     def action_review_valuation(self):
-        self.ensure_one()
         require_manager(self.env)
+        return self._review_historical_valuation()
+
+    def _review_historical_valuation(self):
+        self.ensure_one()
         self.check_access('write')
         self.lock_for_update()
         self.invalidate_recordset(['state', 'valuation_signature'])
@@ -72,6 +75,7 @@ class InventoryCountValuation(models.Model):
             'valuation_stability_report': self._valuation_stability_csv(diagnostics),
             'valuation_stability_rows': diagnostics,
         })
+        self._sync_resolution_drafts()
         return {
             'type': 'ir.actions.act_window', 'name': _('Historical Valuation Review'),
             'res_model': 'tha.inventory.count.import.line',
@@ -122,8 +126,9 @@ class InventoryCountValuation(models.Model):
                 if plan:
                     plan['stability'] = rows
                 if any(row[-1] != 'Stable' for row in rows):
-                    reason = _('Historical incoming moves depend on live cost and their dated values may change. '
-                               'Download the valuation stability CSV from the batch.')
+                    reason = _('Earlier stock values could change. Open Resolve Issues, review the suggested '
+                               'cost and send the supporting closing report to Finance. '
+                               'Technical detail: historical receipts depend on live cost.')
                     review['valuation_blocker'] = ' '.join(filter(None, [review['valuation_blocker'], reason]))
             if plan:
                 plans[product_id] = plan
@@ -468,6 +473,9 @@ class InventoryCountValuation(models.Model):
                     raise UserError(_('Odoo posted a different valued quantity. The batch was rolled back.'))
                 adjusted.add(quant.id)
                 if plan['method'] == 'average':
+                    # The reviewed cost is already established for these new
+                    # moves. A native value dated at the cutoff also anchors
+                    # their valuation in later monthly replays.
                     manual_values.append({
                         'move_id': move.id, 'company_id': self.company_id.id, 'date': cutoff,
                         'value': abs(amount), 'description': _('Historical packaging count %s at cutoff cost', self.name),

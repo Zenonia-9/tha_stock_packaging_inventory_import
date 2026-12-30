@@ -1,9 +1,10 @@
+import hashlib
 import math
 from datetime import timedelta
 
 import pytz
 
-from odoo import _, api, fields, models
+from odoo import _, api, Command, fields, models
 from odoo.exceptions import AccessError, UserError
 from odoo.tools import date_utils
 
@@ -22,6 +23,7 @@ class HistoricalValuationEvidence(models.Model):
     _order = 'id desc'
 
     batch_id = fields.Many2one('tha.inventory.count.import', required=True, ondelete='restrict')
+    resolution_id = fields.Many2one('tha.inventory.count.resolution', readonly=True, ondelete='restrict')
     move_id = fields.Many2one('stock.move', required=True, ondelete='restrict', check_company=True)
     company_id = fields.Many2one(related='batch_id.company_id', store=True)
     product_id = fields.Many2one(related='move_id.product_id')
@@ -39,6 +41,7 @@ class HistoricalValuationEvidence(models.Model):
     effective_at = fields.Datetime(required=True, readonly=True)
     source_at = fields.Datetime(required=True, readonly=True)
     unit_cost = fields.Float(string='Proposed Historical Unit Cost')
+    suggested_cost = fields.Float(string='Suggested Unit Cost', readonly=True)
     approved_total = fields.Monetary(string='Proposed Historical Total', compute='_compute_total')
     document = fields.Binary(string='Archived Report or Finance Evidence', attachment=False)
     document_name = fields.Char()
@@ -111,10 +114,10 @@ class HistoricalValuationEvidence(models.Model):
                 or self.product_id.uom_id.compare(qty, self.evidence_qty)
                 or not self.currency_id.is_zero(move._get_value(at_date=self.source_at) - self.original_value)):
             raise UserError(_('The receipt valuation changed since the diagnostic. Refresh the valuation review.'))
-        if not math.isfinite(self.unit_cost) or self.unit_cost < 0 or not self.document or not (self.reason or '').strip():
-            raise UserError(_('Enter a nonnegative unit cost, attach Finance evidence, and document the reason.'))
+        if not math.isfinite(self.unit_cost) or self.unit_cost < 0:
+            raise UserError(_('Enter a nonnegative unit cost.'))
 
-    def _impact_snapshot(self):
+    def _impact_snapshot(self, proposals=None):
         product = self.product_id.sudo().with_company(self.company_id)
         move = self.move_id.sudo().with_company(self.company_id)
         batch = self.batch_id
@@ -123,7 +126,9 @@ class HistoricalValuationEvidence(models.Model):
         last_closed = date_utils.start_of(batch.count_date, 'month')
         # Always compare the two months preceding the count, and every
         # intervening month if the evidence reaches back further.
-        move_month = date_utils.start_of(pytz.UTC.localize(move.date).astimezone(tz).date(), 'month')
+        proposals = self if proposals is None else proposals
+        earliest = min(proposals.mapped('effective_at'))
+        move_month = date_utils.start_of(pytz.UTC.localize(earliest).astimezone(tz).date(), 'month')
         month = min(move_month, date_utils.add(last_closed, months=-2))
         horizons = []
         while month < last_closed:
@@ -132,7 +137,7 @@ class HistoricalValuationEvidence(models.Model):
             horizon = tz.localize(boundary).astimezone(pytz.UTC).replace(tzinfo=None) - timedelta(seconds=1)
             horizons.append((str(month - timedelta(days=1)), horizon, True))
         horizons.append((str(batch.count_date), cutoff, False))
-        candidate = product.with_context(_tha_evidence_preview=(_PREVIEW, self.id))
+        candidate = product.with_context(_tha_evidence_preview=(_PREVIEW, tuple(proposals.ids)))
         timeline = batch._valued_moves(product)
         if timeline and timeline[-1].date > cutoff:
             date = pytz.UTC.localize(timeline[-1].date).astimezone(tz).date()
@@ -221,9 +226,11 @@ class StockMove(models.Model):
         at_date = fields.Datetime.to_datetime(at_date)
         preview = self.env.context.get('_tha_evidence_preview')
         if isinstance(preview, tuple) and len(preview) == 2 and preview[0] is _PREVIEW:
-            candidate = Evidence.browse(preview[1])
-            if candidate.move_id == self and candidate.effective_at <= at_date:
-                return candidate
+            candidate = Evidence.browse(preview[1]).filtered(
+                lambda record: record.move_id == self and record.effective_at <= at_date
+            )
+            if candidate:
+                return candidate[:1]
         return Evidence.search([
             ('move_id', '=', self.id), ('company_id', '=', self.company_id.id),
             ('state', '=', 'approved'), ('effective_at', '<=', at_date),
@@ -250,8 +257,15 @@ class InventoryCountImport(models.Model):
         self.invalidate_recordset()
         if self.state != 'preview' or self.count_mode != 'historical' or self.company_id != self.env.company:
             raise UserError(_('Open a historical preview in the active company.'))
+        existing = self._sync_resolution_drafts()
+        return {'type': 'ir.actions.act_window', 'name': _('Resolve Valuation Blockers'),
+                'res_model': existing._name, 'view_mode': 'list,form',
+                'domain': [('id', 'in', existing.ids)]}
+
+    def _sync_resolution_drafts(self):
         Evidence = self.env['tha.inventory.count.evidence']
         existing = Evidence.search([('batch_id', '=', self.id)])
+        resolution = self.env['tha.inventory.count.resolution'].search([('batch_id', '=', self.id)], limit=1)
         values = []
         seen = set()
         drafts = {record.move_id.id: record for record in existing if record.state == 'draft'}
@@ -277,18 +291,240 @@ class InventoryCountImport(models.Model):
                 'source_at': at_date,
                 'stored_value': move.value, 'evidence_qty': qty, 'original_value': row[10],
                 'projected_value': row[11] or 0, 'difference': row[12] or 0, 'source': row[7],
+                'suggested_cost': row[8],
             }
             draft = drafts.get(move.id)
             if draft:
                 if (draft.source_at != at_date or draft.effective_at != move.date
                         or draft.evidence_qty != qty or draft.stored_value != move.value
+                        or draft.suggested_cost != snapshot['suggested_cost']
                         or not draft.currency_id.is_zero(draft.original_value - row[10])
                         or not draft.currency_id.is_zero(draft.projected_value - snapshot['projected_value'])):
+                    if draft.unit_cost == draft.suggested_cost:
+                        snapshot['unit_cost'] = snapshot['suggested_cost']
                     internal(draft).write(dict(snapshot, impact=False, impact_data=False,
                                                authorized_by=False, authorized_at=False))
             else:
-                values.append(snapshot)
+                values.append(dict(snapshot, unit_cost=row[8], reason=_(
+                    'Preserve the existing dated stock value and verify it against the closing valuations.',
+                )))
+        if values and not resolution:
+            resolution = internal(self.env['tha.inventory.count.resolution']).create({'batch_id': self.id})
+        if resolution:
+            for vals in values:
+                vals['resolution_id'] = resolution.id
+            legacy = existing.filtered(lambda record: not record.resolution_id and record.state == 'draft')
+            if legacy:
+                internal(legacy).write({'resolution_id': resolution.id})
         existing |= internal(Evidence).create(values)
-        return {'type': 'ir.actions.act_window', 'name': _('Resolve Valuation Blockers'),
-                'res_model': Evidence._name, 'view_mode': 'list,form',
-                'domain': [('id', 'in', existing.ids)]}
+        return existing
+
+    def action_open_resolution(self):
+        self.action_resolve_valuation_blockers()
+        resolution = self.env['tha.inventory.count.resolution'].search([('batch_id', '=', self.id)], limit=1)
+        if not resolution:
+            raise UserError(_('There are no historical costs to resolve. Follow any other messages in Review Valuation.'))
+        return resolution.action_preview_all() if resolution.pending_count else resolution._open()
+
+
+class HistoricalValuationResolution(models.Model):
+    _name = 'tha.inventory.count.resolution'
+    _description = 'Resolve Historical Inventory Valuation Issues'
+    _rec_name = 'batch_id'
+    _batch_unique = models.Constraint('UNIQUE(batch_id)', 'A batch can only have one resolution workspace.')
+
+    batch_id = fields.Many2one('tha.inventory.count.import', required=True, ondelete='restrict')
+    company_id = fields.Many2one(related='batch_id.company_id', store=True)
+    evidence_ids = fields.One2many('tha.inventory.count.evidence', 'resolution_id')
+    document = fields.Binary(string='Optional Closing Report', attachment=False)
+    document_name = fields.Char()
+    preview_data = fields.Json(readonly=True)
+    preview_summary = fields.Text(readonly=True)
+    requires_finance = fields.Boolean(readonly=True)
+    changes_closed = fields.Boolean(readonly=True)
+    pending_count = fields.Integer(compute='_compute_pending_count')
+    authorized_by = fields.Many2one('res.users', readonly=True)
+    authorized_at = fields.Datetime(readonly=True)
+    archive_locked = fields.Boolean(compute='_compute_pending_count')
+
+    @api.depends('evidence_ids.state', 'batch_id.valuation_stability_rows')
+    def _compute_pending_count(self):
+        for wizard in self:
+            active_ids = {row[3] for row in wizard.batch_id.valuation_stability_rows or [] if row[-1] != 'Stable'}
+            wizard.pending_count = len(wizard.evidence_ids.filtered(
+                lambda row: row.state == 'draft' and row.move_id.id in active_ids
+            ))
+            wizard.archive_locked = any(row.state == 'approved' for row in wizard.evidence_ids)
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        require_internal(self.env)
+        clean = self.with_context({
+            key: value for key, value in self.env.context.items() if not key.startswith('default_')
+        })
+        return super(HistoricalValuationResolution, clean).create(vals_list)
+
+    def write(self, vals):
+        if set(vals) - {'document', 'document_name', 'evidence_ids'}:
+            require_internal(self.env)
+        else:
+            self.ensure_one()
+            self._lock_scope()
+            commands = vals.get('evidence_ids', [])
+            for operation, record_id, data in commands:
+                if (operation != Command.UPDATE or record_id not in self.evidence_ids.ids
+                        or set(data) - {'unit_cost'}):
+                    raise AccessError(_('Only proposed costs on this resolution can be edited here.'))
+            if {'document', 'document_name'} & vals.keys():
+                if self.archive_locked:
+                    raise UserError(_('The shared report is retained with the confirmed resolutions.'))
+            if vals.get('document') and len(vals['document']) > 4 * ((MAX_FILE_BYTES + 2) // 3):
+                raise UserError(_('Attach a report of 10 MB or less.'))
+            vals = dict(vals, preview_data=False, preview_summary=False,
+                        authorized_by=False, authorized_at=False)
+        return super().write(vals)
+
+    def _open(self):
+        self.ensure_one()
+        return {'type': 'ir.actions.act_window', 'name': _('Resolve Issues'),
+                'res_model': self._name, 'res_id': self.id, 'view_mode': 'form', 'target': 'current'}
+
+    def _lock_scope(self):
+        self.ensure_one()
+        self.check_access('write')
+        if not (self.env.user.has_group('stock.group_stock_manager')
+                or self.env.user.has_group('account.group_account_manager')):
+            raise AccessError(_('Only Inventory or Accounting administrators can resolve issues.'))
+        self.batch_id.lock_for_update()
+        self.lock_for_update()
+        self.invalidate_recordset()
+        self.batch_id.invalidate_recordset(['state', 'valuation_stability_rows'])
+        if self.company_id != self.env.company or self.batch_id.state != 'preview':
+            raise UserError(_('Open an inventory preview in the active company.'))
+
+    def _proposals(self):
+        self._lock_scope()
+        active_ids = {row[3] for row in self.batch_id.valuation_stability_rows or [] if row[-1] != 'Stable'}
+        proposals = self.evidence_ids.filtered(lambda row: row.state == 'draft' and row.move_id.id in active_ids)
+        if not proposals:
+            raise UserError(_('There are no pending costs to confirm. Review Valuation to refresh the batch.'))
+        proposals.product_id.sorted('id').lock_for_update(allow_referencing=True)
+        for record in proposals.sorted('id'):
+            record._check_draft()
+        return proposals
+
+    def _bulk_snapshot(self, proposals):
+        products, totals = [], {}
+        closed = False
+        for product, records in proposals.grouped('product_id').items():
+            rows = records[0]._impact_snapshot(records)
+            closed |= records[0]._closed_impact(rows)
+            products.append([product.id, product.with_context(lang=None, display_default_code=True).display_name, rows])
+            for day, prior, qty, before, after, report_before, report_after, old_cost, new_cost in rows:
+                entry = totals.setdefault(day, [0.0, 0.0])
+                entry[0] += after - before
+                entry[1] += report_after - report_before
+
+        # Prove the proposal preserves the native dated value of each affected
+        # receipt at the reviewed horizons, in addition to replaying together.
+        prior_rows = self.batch_id.valuation_stability_rows or []
+        unchanged = True
+        for record in proposals:
+            move = record.move_id.sudo().with_company(self.company_id)
+            candidate = move.with_context(_tha_evidence_preview=(_PREVIEW, tuple(proposals.ids)))
+            for diagnostic in prior_rows:
+                if diagnostic[3] == move.id:
+                    at_date = fields.Datetime.to_datetime(diagnostic[6])
+                    unchanged &= math.isclose(
+                        move._get_value(at_date=at_date), candidate._get_value(at_date=at_date),
+                        rel_tol=0, abs_tol=1e-9,
+                    )
+        finance = _PRIMARY_REPORT not in self.env or closed or not unchanged or any(
+            not math.isclose(after, before, rel_tol=0, abs_tol=1e-9)
+            or self.currency_id.compare_amounts(report_after, report_before)
+            for _, _, rows in products
+            for _, _, _, before, after, report_before, report_after, _, _ in rows
+        )
+        inputs = [
+            [r.id, r.unit_cost, r.reason or '', self._document_digest(r.document)] for r in proposals.sorted('id')
+        ]
+        return {
+            'products': products, 'totals': [[day, *totals[day]] for day in sorted(totals)],
+            'finance': bool(finance), 'closed': bool(closed), 'inputs': inputs,
+            'shared_document': self._document_digest(self.document),
+        }
+
+    currency_id = fields.Many2one(related='company_id.currency_id')
+
+    @staticmethod
+    def _document_digest(document):
+        if not document:
+            return False
+        return hashlib.sha256(document.encode() if isinstance(document, str) else document).hexdigest()
+
+    def action_preview_all(self):
+        proposals = self._proposals()
+        result = self._bulk_snapshot(proposals)
+        if result['closed']:
+            summary = _('A previous closing valuation would change. Two Accounting administrators must review it.')
+        elif result['finance']:
+            summary = _('Some values could change. An Accounting administrator must review these costs.')
+        else:
+            summary = _('The replay verified that these costs preserve the existing dated values. You can confirm them together.')
+        lines = [summary, '', _('Closing date | Combined change in Stock Valuation Report')]
+        lines.extend(f'{day} | {self.currency_id.format(report_delta)}' for day, _, report_delta in result['totals'])
+        lines.append('')
+        for product_id, product, rows in result['products']:
+            lines.append(product)
+            lines.extend(f'{day}: {self.currency_id.format(before)} → {self.currency_id.format(after)}'
+                         for day, _, _, _, _, before, after, _, _ in rows)
+        values = {'preview_data': result, 'preview_summary': '\n'.join(lines),
+                  'requires_finance': result['finance'], 'changes_closed': result['closed']}
+        if result != self.preview_data:
+            values.update(authorized_by=False, authorized_at=False)
+        internal(self).write(values)
+        return self._open()
+
+    def _verified(self, proposals):
+        result = self._bulk_snapshot(proposals)
+        if result != self.preview_data:
+            raise UserError(_('The costs or inventory changed. Use Preview All again before confirming.'))
+        return result
+
+    def action_authorize_all(self):
+        if not self.env.user.has_group('account.group_account_manager'):
+            raise AccessError(_('An Accounting administrator must authorize changes to closed valuations.'))
+        if not self._verified(self._proposals())['closed']:
+            raise UserError(_('The preview shows no changes to previous closings.'))
+        internal(self).write({'authorized_by': self.env.uid, 'authorized_at': fields.Datetime.now()})
+        return self._open()
+
+    def action_confirm_all(self):
+        proposals = self._proposals()
+        result = self._verified(proposals)
+        finance = self.env.user.has_group('account.group_account_manager')
+        if result['finance'] and not finance:
+            raise AccessError(_('Ask an Accounting administrator to review and confirm this preview.'))
+        if result['closed'] and (not self.authorized_by or self.authorized_by == self.env.user):
+            raise UserError(_('A different Accounting administrator must first authorize the closed valuation change.'))
+        with self.env.cr.savepoint():
+            for record in proposals:
+                reason = (_('Finance confirmed this dated cost after reviewing the combined valuation preview.')
+                          if result['finance'] else
+                          _('Confirmed by replay: this cost preserves the existing dated receipt and closing values.'))
+                if record.reason:
+                    reason += '\n' + record.reason
+                internal(record).write({
+                    'state': 'approved', 'approved_by': self.env.uid, 'approved_at': fields.Datetime.now(),
+                    'authorized_by': self.authorized_by.id if result['closed'] else False,
+                    'authorized_at': self.authorized_at if result['closed'] else False,
+                    'reason': reason, 'impact': self.preview_summary, 'impact_data': result['products'],
+                })
+            self.batch_id.sudo()._review_historical_valuation()
+            internal(self).write({
+                'preview_data': False, 'preview_summary': _('Costs confirmed. The valuation review has been refreshed.'),
+                'requires_finance': False, 'changes_closed': False,
+            })
+        if self.env.user.has_group('stock.group_stock_manager'):
+            return self.batch_id.open_action()
+        return self._open()

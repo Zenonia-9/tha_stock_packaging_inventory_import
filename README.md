@@ -103,21 +103,29 @@ before applying. The batch blocks when an existing dated value is projected
 to change or the projected value cannot be established. Apply recomputes the
 checks before posting. Export again after refreshing the valuation review.
 
-For a receipt with mutable historical cost, open **Resolve Valuation Blockers**
-on the batch. Enter a documented cost per valuation unit, attach the archived
-report or Finance evidence, and record the reason. **Preview Financial Impact**
-compares the company's native dated AVCO and the primary report calculation at
-the preceding monthly closings and the reporting cutoff. Compare the preview
-against the attached archived reports before approving. Accounting
-administrators approve evidence from the resolution form or Accounting's
-**Historical Valuation Evidence** menu. A change at a preceding closing
-requires explicit authorization by a different Accounting administrator.
-Editing the evidence or a changed replay invalidates the preview or authorization.
+**Review Valuation** creates draft resolutions for receipts whose dated values
+could change. Open **Resolve Valuation Blockers** to preview them together.
+Suggestions preserve the receipt's existing dated cost and remain proposals
+until confirmed. The preview replays the proposals together, including the
+change per product and in total at the previous closings and reporting cutoff.
+Use **Preview All** again after changing a proposed cost.
+
+Inventory administrators can **Confirm All** when replay verifies that dated
+values stay the same. If the preview cannot verify stability, an Accounting
+administrator reviews the batch from **Accounting → Inventory Valuation Issues**.
+A change to a previous closing requires authorization by a second Accounting
+administrator. The importer records the reason automatically. A closing report
+can be attached once under **Advanced Details** and retained with the
+resolutions, but it is optional.
 
 Approved evidence is immutable and supplies only the otherwise unresolved
 cost for that receipt during dated replay, effective from the receipt date.
-The approval changes neither the stored receipt value nor accounting entries.
-Rerun **Review Valuation** after approval, then apply the batch.
+The confirmation changes neither the stored receipt value nor accounting
+entries. It refreshes **Review Valuation** automatically. Apply when the review
+has cleared. Future batches reuse confirmed evidence. A new historical AVCO
+receipt posted by this addon also receives a native move-specific valuation
+record at the reviewed cost and movement date, so it does not need a separate
+resolution in a later batch.
 
 Apply rechecks the review against live stock and valuation. Eligible AVCO
 corrections use the reviewed cutoff cost, including exact-zero deficit
