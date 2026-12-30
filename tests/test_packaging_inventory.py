@@ -167,6 +167,47 @@ class TestPackagingInventory(TransactionCase):
         self.assertAlmostEqual(quant.product_id._run_avco(at_date=batch.move_ids.date)[1], 1510 * 276)
         self.assertAlmostEqual(quant.product_id._run_avco()[1], 1510 * 276 + 600 * 277)
 
+    def test_historical_avco_decrease_reconciles_stored_and_dated_replay(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        quant, receipt, later = self._historical_fixture(cost_method='average')
+        product = quant.product_id
+        self.env['product.value'].create([
+            {'move_id': move.id, 'value': value, 'date': move.date, 'company_id': self.env.company.id}
+            for move, value in ((receipt, 1500 * 276), (later, 600 * 277))
+        ])
+        receipt.value = 1500 * 300
+        batch = self._historical_preview(quant, 1430)
+        signature = batch.valuation_signature
+        later_date = later.date
+        model = type(product)
+        native_replay = model._run_avco
+
+        def mismatched_replay(record, *args, **kwargs):
+            cost, value = native_replay(record, *args, **kwargs)
+            if record == product and not kwargs.get('at_date') and quant.quantity == 2030:
+                value += 1
+            return cost, value
+
+        with patch.object(model, '_run_avco', mismatched_replay):
+            with self.assertRaisesRegex(UserError, 'did not reconcile'):
+                batch.action_apply_historical()
+        self.assertEqual(batch.state, 'preview')
+        self.assertFalse(batch.move_ids)
+        self.assertFalse(quant.inventory_quantity_set)
+        self.assertEqual(quant.quantity, 2100)
+        self.assertEqual(batch.valuation_signature, signature)
+
+        batch.action_apply_historical()
+        self.assertEqual(batch.state, 'applied')
+        self.assertEqual(batch.move_ids.date, batch.cutoff - timedelta(seconds=1))
+        self.assertEqual(batch.move_ids.value, 70 * 276)
+        self.assertAlmostEqual(product._run_avco(at_date=batch.move_ids.date)[1], 1430 * 276)
+        self.assertAlmostEqual(product._run_avco()[1], 1430 * 300 + 600 * 277)
+        self.assertEqual(quant.quantity, 2030)
+        self.assertEqual(receipt.value, 1500 * 300)
+        self.assertEqual((later.date, later.value), (later_date, 600 * 277))
+
     def test_historical_avco_addition_clears_negative_cutoff(self):
         if 'cost_method' not in self.env['product.product']._fields:
             self.skipTest('Stock accounting is required for costing tests.')

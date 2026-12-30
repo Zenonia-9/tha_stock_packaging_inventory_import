@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import math
 from collections import defaultdict
 from datetime import timedelta
@@ -8,6 +9,8 @@ from odoo import _, fields, models
 from odoo.exceptions import UserError
 
 from .common import internal, require_manager
+
+_logger = logging.getLogger(__name__)
 
 
 class InventoryCountValuation(models.Model):
@@ -218,9 +221,29 @@ class InventoryCountValuation(models.Model):
             review['valuation_blocker'] = _('%(product)s: %(reason)s', product=product.display_name, reason=reason)
             return None, review
 
+        # Native undated replay uses stored inbound move values, whereas the
+        # dated replay above asks each receipt for its value at the cutoff.
+        # With positive opening stock and only later receipts, the reviewed
+        # correction at the cutoff is linear on both bases. A later issue,
+        # negative opening or reset can change the weighted cost of that delta.
+        stored_baseline = None
+        if (product.cost_method == 'average' and uom.compare(cutoff_qty, 0) > 0
+                and (all(delta > 0 for delta in deltas) or all(delta < 0 for delta in deltas))
+                and all(move.is_in and not move.is_out and not move.is_dropship
+                        for move in later)):
+            _, stored_baseline = product._run_avco()
+            if deltas[0] < 0:
+                later_value = sum(move.value for move in later)
+                stored_cutoff_cost = (stored_baseline - later_value) / cutoff_qty
+                current_value = stored_baseline + sum(deltas) * stored_cutoff_cost
+            else:
+                current_value = stored_baseline + sum(corrections)
+            review['valuation_projected_current'] = current_value
+
         return {
             'method': product.cost_method, 'cost': cost, 'cutoff_qty': corrected_qty,
             'cutoff_value': projected_cutoff, 'current_qty': current_qty, 'current_value': current_value,
+            'stored_baseline': stored_baseline,
             'corrections': [[line.id, delta, value] for (line, row, quant, target), delta, value in zip(entries, deltas, corrections)],
             'later_moves': [[move.id, str(move.date), self._valued_delta(move), move.value] for move in later],
         }, review
@@ -340,6 +363,15 @@ class InventoryCountValuation(models.Model):
                 product._update_standard_price()
                 cutoff_value = product._run_avco(at_date=cutoff)[1]
                 current_value = product._run_avco()[1]
+                if _logger.isEnabledFor(logging.DEBUG):
+                    for move in self._valued_moves(product):
+                        _logger.debug(
+                            "Historical valuation batch=%s company=%s product=%s move=%s "
+                            "reference=%s date=%s delta=%s stored=%s dated_cutoff=%s",
+                            self.id, self.company_id.id, product_id, move.id,
+                            move.reference, move.date, self._valued_delta(move), move.value,
+                            move._get_value(at_date=cutoff) if move.is_in and move.date <= cutoff else None,
+                        )
                 # Odoo's AVCO replay uses unrounded float arithmetic for move
                 # layers. Compare using a small absolute tolerance for binary
                 # float noise, while retaining currency comparison as the
@@ -347,6 +379,12 @@ class InventoryCountValuation(models.Model):
                 tolerance = min(currency.rounding / 2, 0.005)
                 if (not math.isclose(cutoff_value, plan['cutoff_value'], rel_tol=0, abs_tol=tolerance)
                         or not math.isclose(current_value, plan['current_value'], rel_tol=0, abs_tol=tolerance)):
+                    _logger.warning(
+                        "Historical valuation mismatch batch=%s company=%s product=%s "
+                        "stored baseline=%s cutoff actual=%s expected=%s current actual=%s expected=%s",
+                        self.id, self.company_id.id, product_id, plan['stored_baseline'],
+                        cutoff_value, plan['cutoff_value'], current_value, plan['current_value'],
+                    )
                     raise UserError(_(
                         '%(product)s did not reconcile. Cutoff %(cutoff)s, expected %(expected_cutoff)s. '
                         'Current %(current)s, expected %(expected_current)s. The batch was rolled back.',
