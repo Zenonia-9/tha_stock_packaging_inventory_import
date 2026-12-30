@@ -371,6 +371,81 @@ class TestPackagingInventory(TransactionCase):
         batch.action_apply_historical()
         self.assertEqual(quant.quantity, 15)
 
+    def test_historical_reference_defaults_and_is_set_at_move_creation(self):
+        quant, receipt, later = self._historical_fixture()
+        batch = self._historical_preview(quant, 1800, '2024-11-30')
+        self.assertEqual(batch.adjustment_reference, 'Nov Closing')
+        signature = batch.valuation_signature
+        batch.adjustment_reference = '  Main Nov Closing  '
+        self.assertEqual(batch.adjustment_reference, 'Main Nov Closing')
+        self.assertEqual(batch.valuation_signature, signature)
+        batch.action_apply_historical()
+        move = batch.move_ids.ensure_one()
+        self.assertEqual(move.inventory_name, 'Main Nov Closing')
+        self.assertEqual(move.reference, 'Main Nov Closing')
+        self.assertEqual(move.move_line_ids.reference, 'Main Nov Closing')
+        token = move.tha_packaging_adjustment_token
+        self.assertTrue(token)
+        batch.adjustment_reference = 'November Closing'
+        self.assertEqual(batch.move_ids, move)
+        self.assertEqual(move.tha_packaging_adjustment_token, token)
+        self.assertEqual(move.reference, 'November Closing')
+        with self.assertRaisesRegex(UserError, 'already been confirmed or applied'):
+            batch.action_apply_historical()
+
+    def test_rename_applied_legacy_batch_updates_only_linked_move_references(self):
+        quant, receipt, later = self._historical_fixture()
+        other_quant, other_receipt, other_later = self._historical_fixture()
+        quants = quant | other_quant
+        template = self._template(quants)
+        data = self._edit_file(template, {quant.id: {5: 1800}, other_quant.id: {5: 2105}})
+        batch = self.batches._preview_upload(data, 'November.xlsx', 'historical', '2024-11-30')
+        batch.action_review_valuation()
+        batch.action_apply_historical()
+        moves = batch.move_ids
+        self.assertEqual(len(moves), 2)
+        legacy_ref = 'Historical count fixture (original batch token)'
+        internal(moves).write({'inventory_name': legacy_ref, 'tha_packaging_adjustment_token': False})
+        internal(batch).write({'adjustment_reference': False, 'adjustment_reference_history': False})
+        later.inventory_name = legacy_ref
+        move_fields = ['quantity', 'product_uom_qty', 'date', 'state', 'value', 'account_move_id']
+        line_fields = ['quantity', 'date', 'state', 'move_id']
+        before_moves = moves.read(move_fields)
+        before_lines = moves.move_line_ids.read(line_fields)
+        audit_before = batch.read(['imported_at', 'imported_by', 'valuation_signature', 'state'])
+        quant_before = quants.mapped('quantity')
+        stock_move_count = self.env['stock.move'].search_count([])
+        journal_count = self.env['account.move'].search_count([])
+        value_count = self.env['product.value'].search_count([])
+        manager = self.env['res.users'].create({
+            'name': 'Adjustment Reference Manager', 'login': 'adjustment.reference.manager',
+            'group_ids': [Command.set([self.env.ref('stock.group_stock_manager').id])],
+        })
+        clerk = self.env['res.users'].create({
+            'name': 'Adjustment Reference Clerk', 'login': 'adjustment.reference.clerk',
+            'group_ids': [Command.set([self.env.ref('stock.group_stock_user').id])],
+        })
+        with self.assertRaises(AccessError):
+            batch.with_user(clerk).write({'adjustment_reference': 'Unauthorized'})
+        with patch.object(type(quants), 'action_apply_inventory', side_effect=AssertionError('Adjustment rerun')):
+            batch.with_user(manager).write({'adjustment_reference': 'Nov Closing'})
+            batch.with_user(manager).write({'adjustment_reference': 'Nov Closing'})
+
+        self.assertEqual(batch.move_ids, moves)
+        self.assertEqual(moves.mapped('reference'), ['Nov Closing', 'Nov Closing'])
+        self.assertEqual(set(moves.move_line_ids.mapped('reference')), {'Nov Closing'})
+        self.assertEqual(later.inventory_name, legacy_ref)
+        self.assertEqual(moves.read(move_fields), before_moves)
+        self.assertEqual(moves.move_line_ids.read(line_fields), before_lines)
+        self.assertEqual(quants.mapped('quantity'), quant_before)
+        self.assertEqual(batch.read(['imported_at', 'imported_by', 'valuation_signature', 'state']), audit_before)
+        self.assertEqual(self.env['stock.move'].search_count([]), stock_move_count)
+        self.assertEqual(self.env['account.move'].search_count([]), journal_count)
+        self.assertEqual(self.env['product.value'].search_count([]), value_count)
+        self.assertEqual(len(batch.adjustment_reference_history), 1)
+        self.assertEqual(batch.adjustment_reference_history[0]['previous_move_references'], [legacy_ref])
+        self.assertEqual(batch.adjustment_reference_history[0]['user_id'], manager.id)
+
     def test_historical_albumin_preview_apply_and_audit(self):
         quant, receipt, later = self._historical_fixture()
         move_count = self.env['stock.move'].search_count([])

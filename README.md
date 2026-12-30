@@ -80,6 +80,12 @@ in the company contact timezone (UTC when unset), the historical adjustment,
 current on-hand, and projected current on-hand. Preview does not stage quantities
 in Physical Inventory. Blank counts are skipped and explicit zero counts are included.
 
+**Adjustment Reference** defaults to the count month followed by **Closing**,
+for example **Nov Closing**. Inventory administrators can edit it before
+applying or on an already applied historical batch. Saving an applied batch
+renames only its linked adjustments, without reposting the count. The batch
+retains the previous references and who changed them.
+
 An inventory manager opens **Review Valuation** before applying a historical
 batch. Every changed row shows the internal reference, cutoff quantity and
 value, proposed unit cost and evidence, projected cutoff and current values,

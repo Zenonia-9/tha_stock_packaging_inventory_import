@@ -29,6 +29,8 @@ class InventoryCountImport(models.Model):
         default='current', required=True, readonly=True,
     )
     count_date = fields.Date(readonly=True)
+    adjustment_reference = fields.Char(copy=False)
+    adjustment_reference_history = fields.Json(readonly=True, copy=False)
     cutoff = fields.Datetime(readonly=True, help='Exclusive UTC boundary after the count date.')
     cutoff_timezone = fields.Char(string='Company Timezone', readonly=True)
     move_ids = fields.Many2many('stock.move', string='Adjustment Moves', readonly=True)
@@ -63,8 +65,56 @@ class InventoryCountImport(models.Model):
         return super().create(vals_list)
 
     def write(self, vals):
+        if set(vals) == {'adjustment_reference'}:
+            return self._change_adjustment_reference(vals['adjustment_reference'])
         require_internal(self.env)
         return super().write(vals)
+
+    @api.model
+    def _default_adjustment_reference(self, count_date):
+        return _('%s Closing', count_date.strftime('%b'))
+
+    def _change_adjustment_reference(self, value):
+        require_manager(self.env)
+        self.check_access('write')
+        reference = (value or '').strip()
+        if not reference:
+            raise UserError(_('Enter an adjustment reference.'))
+        self.sorted('id').lock_for_update()
+        self.invalidate_recordset(['state', 'move_ids', 'adjustment_reference', 'adjustment_reference_history'])
+        if any(batch.count_mode != 'historical' or batch.state not in ('preview', 'applied')
+               or batch.company_id != self.env.company for batch in self):
+            raise UserError(_('Edit the reference on a historical count in the active company.'))
+
+        with self.env.cr.savepoint():
+            for batch in self:
+                moves = batch.move_ids if batch.state == 'applied' else self.env['stock.move']
+                if moves:
+                    moves.check_access('write')
+                    moves.sorted('id').lock_for_update(allow_referencing=True)
+                    moves.invalidate_recordset(['inventory_name', 'state', 'is_inventory', 'company_id'])
+                    if any(move.state != 'done' or not move.is_inventory or move.company_id != batch.company_id
+                           for move in moves):
+                        raise UserError(_('This batch contains a move that cannot be renamed.'))
+                affected = moves.filtered(lambda move: move.inventory_name != reference)
+                if batch.adjustment_reference == reference and not affected:
+                    continue
+                history = list(batch.adjustment_reference_history or [])
+                history.append({
+                    'at': fields.Datetime.to_string(fields.Datetime.now()),
+                    'user_id': self.env.uid,
+                    'previous_batch_reference': batch.adjustment_reference or '',
+                    'previous_move_references': sorted({move.inventory_name or '' for move in affected}),
+                    'reference': reference,
+                })
+                if affected:
+                    # Native Odoo recomputes the displayed reference from this
+                    # label. No stock or valuation methods are called here.
+                    affected.write({'inventory_name': reference})
+                super(InventoryCountImport, batch).write({
+                    'adjustment_reference': reference, 'adjustment_reference_history': history,
+                })
+        return True
 
     def unlink(self):
         require_internal(self.env)
@@ -95,7 +145,8 @@ class InventoryCountImport(models.Model):
             for line, identity in zip(lines, identities):
                 line['cutoff_on_hand'] = balances[self._stock_key(identity)]
             historical.update(count_mode=count_mode, count_date=count_date,
-                              cutoff=cutoff, cutoff_timezone=company_tz)
+                              cutoff=cutoff, cutoff_timezone=company_tz,
+                              adjustment_reference=self._default_adjustment_reference(count_date))
         return internal(self).create({
             **historical,
             'name': _('Packaging count import — %s', fields.Datetime.now()),
@@ -122,7 +173,7 @@ class InventoryCountImport(models.Model):
         require_manager(self.env)
         self.check_access('write')
         self.lock_for_update()
-        self.invalidate_recordset(['state', 'valuation_signature'])
+        self.invalidate_recordset(['state', 'valuation_signature', 'adjustment_reference'])
         if self.state != 'preview':
             raise UserError(_('This batch has already been confirmed or applied.'))
         if self.company_id != self.env.company:
@@ -249,17 +300,20 @@ class InventoryCountImport(models.Model):
         if self.valuation_signature != self._valuation_digest(plans, reviews):
             raise UserError(_('Valuation has not been reviewed or has changed. Run Review Valuation before applying.'))
         moves = self.env['stock.move']
+        reference = self.adjustment_reference or self._default_adjustment_reference(self.count_date)
         if staged:
             # Staging and native apply run in the same transaction, with the reviewed delta
             # encoded as a current target. No pending count is exposed to other sessions.
             self._stage_counts(staged)
             quants = self.env['stock.quant'].concat(*(line.quant_id for line, _, _, _ in staged))
-            reference = _('Historical count %(batch)s (%(token)s)', batch=self.id, token=uuid.uuid4().hex)
-            result = quants.with_context(inventory_name=reference).action_apply_inventory(effective_date)
+            token = uuid.uuid4().hex
+            result = internal(quants).with_context(
+                inventory_name=reference, _tha_packaging_adjustment_token=token,
+            ).action_apply_inventory(effective_date)
             if result:
                 raise UserError(_('The stock adjustment has a conflict. Upload again to review current quantities.'))
             moves = moves.search([
-                ('inventory_name', '=', reference), ('company_id', '=', self.company_id.id),
+                ('tha_packaging_adjustment_token', '=', token), ('company_id', '=', self.company_id.id),
                 ('state', '=', 'done'), ('is_inventory', '=', True),
             ])
             if (len(moves) != len(staged) or any(move.date != effective_date or not move.move_line_ids
@@ -277,6 +331,7 @@ class InventoryCountImport(models.Model):
         internal(self).write({
             'state': 'applied', 'imported_by': self.env.user.id,
             'imported_at': fields.Datetime.now(), 'move_ids': [Command.set(moves.ids)],
+            'adjustment_reference': reference,
         })
         return self.open_action()
 

@@ -20,7 +20,7 @@
         <field name="name">tha.inventory.count.import.form</field>
         <field name="model">tha.inventory.count.import</field>
         <field name="arch" type="xml">
-            <form create="0" edit="0" delete="0">
+            <form create="0" delete="0">
                 <header>
                     <button name="action_confirm" type="object" string="Update Counted Quantities" class="btn-primary"
                             invisible="state != 'preview' or count_mode == 'historical'" confirm="Replace the existing counted quantities with these totals? Stock adjustments will still require the normal Apply action."/>
@@ -46,6 +46,8 @@
                             <field name="company_id"/>
                             <field name="count_mode"/>
                             <field name="count_date" invisible="count_mode != 'historical'"/>
+                            <field name="adjustment_reference" invisible="count_mode != 'historical'"
+                                   groups="stock.group_stock_manager" placeholder="e.g. Nov Closing"/>
                             <field name="valuation_reviewed_at" invisible="count_mode != 'historical'"/>
                             <field name="line_count"/>
                             <field name="file_data" filename="filename"/>
