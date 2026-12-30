@@ -109,6 +109,9 @@ Suggestions preserve the receipt's existing dated cost and remain proposals
 until confirmed. The preview replays the proposals together, including the
 change per product and in total at the previous closings and reporting cutoff.
 Use **Preview All** again after changing a proposed cost.
+Existing batches from earlier versions pick up their active drafts when you
+review the batch or open **Resolve Valuation Blockers**. Costs and evidence
+already entered on a draft are retained.
 
 Inventory administrators can **Confirm All** when replay verifies that dated
 values stay the same. If the preview cannot verify stability, an Accounting

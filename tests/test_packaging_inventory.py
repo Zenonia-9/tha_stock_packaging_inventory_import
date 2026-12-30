@@ -11,6 +11,8 @@ from odoo.exceptions import AccessError, UserError
 from odoo.service.model import call_kw
 from odoo.tests import TransactionCase, tagged
 
+from ..models.common import internal
+
 
 @tagged('post_install', '-at_install')
 class TestPackagingInventory(TransactionCase):
@@ -321,6 +323,53 @@ class TestPackagingInventory(TransactionCase):
         self.assertFalse(self.env['tha.inventory.count.resolution'].search([
             ('batch_id', 'in', [december.id, january.id]),
         ]))
+
+    def test_upgrade_links_existing_drafts_without_creating_duplicates(self):
+        product, first, quant = self._mutable_inventory_receipt_fixture(10, 10, 110)
+        second = self._done_count_move(product, product.property_stock_inventory, self.location,
+                                       10, first.date + timedelta(seconds=1))
+        second.value = 110
+        product.with_context(disable_auto_revaluation=True).standard_price = 10
+        Evidence = self.env['tha.inventory.count.evidence']
+        Workspace = self.env['tha.inventory.count.resolution']
+        # Recreate the persisted state left by 1.2.9: a reviewed, blocked
+        # batch with move-specific drafts and no batch resolution workspace.
+        with patch.object(type(self.batches), '_sync_resolution_drafts', return_value=Evidence):
+            batch = self._historical_preview(quant, 15, '2024-11-30')
+        drafts = internal(Evidence).create([
+            {'batch_id': batch.id, 'move_id': move.id, 'effective_at': move.date,
+             'source_at': move.date, 'evidence_qty': 10, 'stored_value': 110,
+             'original_value': 100, 'projected_value': 110, 'difference': 10,
+             **extra}
+            for move, extra in [
+                (first, {}),
+                (second, {'unit_cost': 9, 'reason': 'Existing Finance note',
+                          'document': base64.b64encode(b'Existing supporting document')}),
+            ]
+        ])
+        self.assertFalse(Workspace.search([('batch_id', '=', batch.id)]))
+        self.assertEqual(batch.valuation_issue_count, 2)
+        action = batch.action_open_resolution()
+        wizard = Workspace.browse(action['res_id'])
+        self.assertEqual(wizard.evidence_ids, drafts)
+        self.assertEqual(drafts.mapped('suggested_cost'), [10, 10])
+        self.assertEqual(drafts.mapped('unit_cost'), [10, 9])
+        self.assertTrue(drafts[0].reason)
+        self.assertEqual(drafts[1].reason, 'Existing Finance note')
+        self.assertTrue(drafts[1].document)
+        self.assertTrue(wizard.preview_data)
+        self.assertEqual(batch.action_open_resolution()['res_id'], wizard.id)
+        self.assertEqual(Workspace.search_count([('batch_id', '=', batch.id)]), 1)
+        self.assertEqual(Evidence.search_count([('batch_id', '=', batch.id)]), 2)
+        drafts[1].unit_cost = 10
+        wizard.action_preview_all()
+        wizard.action_confirm_all()
+        self.assertEqual(set(drafts.mapped('state')), {'approved'})
+        self.assertFalse(batch.line_ids.valuation_blocker)
+        batch.action_review_valuation()
+        self.assertEqual(wizard.evidence_ids, drafts)
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 15)
 
     def test_historical_albumin_preview_apply_and_audit(self):
         quant, receipt, later = self._historical_fixture()

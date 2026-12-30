@@ -267,6 +267,8 @@ class InventoryCountImport(models.Model):
         existing = Evidence.search([('batch_id', '=', self.id)])
         resolution = self.env['tha.inventory.count.resolution'].search([('batch_id', '=', self.id)], limit=1)
         values = []
+        legacy = Evidence.browse()
+        default_reason = _('Preserve the existing dated stock value and verify it against the closing valuations.')
         seen = set()
         drafts = {record.move_id.id: record for record in existing if record.state == 'draft'}
         seen.update(record.move_id.id for record in existing if record.state != 'draft')
@@ -295,7 +297,17 @@ class InventoryCountImport(models.Model):
             }
             draft = drafts.get(move.id)
             if draft:
-                if (draft.source_at != at_date or draft.effective_at != move.date
+                if not draft.resolution_id:
+                    legacy |= draft
+                    # Older drafts may already contain a cost entered by staff.
+                    # Only seed a proposal when the previous draft is blank.
+                    if not draft.unit_cost and not draft.document and not draft.reason:
+                        snapshot['unit_cost'] = snapshot['suggested_cost']
+                    if not draft.reason:
+                        snapshot['reason'] = default_reason
+                    internal(draft).write(dict(snapshot, impact=False, impact_data=False,
+                                               authorized_by=False, authorized_at=False))
+                elif (draft.source_at != at_date or draft.effective_at != move.date
                         or draft.evidence_qty != qty or draft.stored_value != move.value
                         or draft.suggested_cost != snapshot['suggested_cost']
                         or not draft.currency_id.is_zero(draft.original_value - row[10])
@@ -305,15 +317,12 @@ class InventoryCountImport(models.Model):
                     internal(draft).write(dict(snapshot, impact=False, impact_data=False,
                                                authorized_by=False, authorized_at=False))
             else:
-                values.append(dict(snapshot, unit_cost=row[8], reason=_(
-                    'Preserve the existing dated stock value and verify it against the closing valuations.',
-                )))
-        if values and not resolution:
+                values.append(dict(snapshot, unit_cost=row[8], reason=default_reason))
+        if (values or legacy) and not resolution:
             resolution = internal(self.env['tha.inventory.count.resolution']).create({'batch_id': self.id})
         if resolution:
             for vals in values:
                 vals['resolution_id'] = resolution.id
-            legacy = existing.filtered(lambda record: not record.resolution_id and record.state == 'draft')
             if legacy:
                 internal(legacy).write({'resolution_id': resolution.id})
         existing |= internal(Evidence).create(values)
