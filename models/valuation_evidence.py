@@ -329,11 +329,28 @@ class InventoryCountImport(models.Model):
         return existing
 
     def action_open_resolution(self):
-        self.action_resolve_valuation_blockers()
+        self.ensure_one()
+        self.check_access('read')
+        if self.env.user.has_group('stock.group_stock_manager'):
+            self.action_resolve_valuation_blockers()
+        elif not self.env.user.has_group('account.group_account_manager'):
+            raise AccessError(_('Only Inventory or Accounting administrators can open valuation resolutions.'))
         resolution = self.env['tha.inventory.count.resolution'].search([('batch_id', '=', self.id)], limit=1)
         if not resolution:
-            raise UserError(_('There are no historical costs to resolve. Follow any other messages in Review Valuation.'))
+            raise UserError(_('There are no resolution drafts yet. Ask an Inventory administrator to run Review Valuation.'))
         return resolution.action_preview_all() if resolution.pending_count else resolution._open()
+
+    def action_view_valuation_evidence(self):
+        self.ensure_one()
+        self.check_access('read')
+        if not (self.env.user.has_group('stock.group_stock_manager')
+                or self.env.user.has_group('account.group_account_manager')):
+            raise AccessError(_('Only Inventory or Accounting administrators can review valuation evidence.'))
+        return {
+            'type': 'ir.actions.act_window', 'name': _('Historical Valuation Evidence'),
+            'res_model': 'tha.inventory.count.evidence', 'view_mode': 'list,form',
+            'domain': [('batch_id', '=', self.id)], 'target': 'current',
+        }
 
 
 class HistoricalValuationResolution(models.Model):

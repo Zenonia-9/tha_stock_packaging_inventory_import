@@ -121,7 +121,10 @@ already entered on a draft are retained.
 
 Inventory administrators can **Confirm All** when replay verifies that dated
 values stay the same. If the preview cannot verify stability, an Accounting
-administrator reviews the batch from **Accounting → Inventory Valuation Issues**.
+administrator opens the batch from **Packaging Count Imports** and selects
+**Resolve Valuation Blockers**. Accounting administrators without Inventory
+menu access can open a direct link to the batch from an Inventory administrator.
+Use **Valuation Evidence** on the batch to review draft and approved evidence.
 A change to a previous closing requires authorization by a second Accounting
 administrator. The importer records the reason automatically. A closing report
 can be attached once under **Advanced Details** and retained with the

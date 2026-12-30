@@ -283,6 +283,22 @@ class TestPackagingInventory(TransactionCase):
         self.assertFalse(wizard.document)
         self.assertEqual(batch.action_open_resolution()['res_id'], wizard.id)
         self.assertFalse(wizard.requires_finance)
+        accountant = self.env['res.users'].create({
+            'name': 'Accounting Batch Reviewer', 'login': 'accounting.batch.reviewer',
+            'group_ids': [Command.set([self.env.ref('account.group_account_manager').id])],
+        })
+        self.assertFalse(accountant.has_group('stock.group_stock_manager'))
+        finance_batch = batch.with_user(accountant)
+        view = finance_batch.get_view(
+            self.env.ref('tha_stock_packaging_inventory_import.inventory_count_import_form').id, 'form',
+        )['arch']
+        self.assertIn('action_view_valuation_evidence', view)
+        self.assertNotIn('name="line_ids"', view)
+        self.assertEqual(finance_batch.action_open_resolution()['res_id'], wizard.id)
+        action = finance_batch.action_view_valuation_evidence()
+        self.assertEqual(action['domain'], [('batch_id', '=', batch.id)])
+        finance_evidence = self.env[action['res_model']].with_user(accountant).search(action['domain'])
+        self.assertEqual(finance_evidence, wizard.evidence_ids)
         vals = {'evidence_ids': [Command.update(record.id, {'unit_cost': 10.01})
                                  for record in wizard.evidence_ids]}
         wizard.write(vals)
@@ -306,6 +322,7 @@ class TestPackagingInventory(TransactionCase):
         self.assertEqual((first.value, second.value), (110, 110))
         batch.action_apply_historical()
         self.assertEqual(quant.quantity, 15)
+        self.assertEqual(set(finance_evidence.mapped('state')), {'approved'})
 
         december = self._historical_preview(quant, 16, '2024-12-31')
         self.assertFalse(december.line_ids.valuation_blocker)

@@ -9,7 +9,7 @@
                 <field name="create_uid"/>
                 <field name="create_date"/>
                 <field name="count_mode"/>
-                <field name="line_count"/>
+                <field name="line_count" groups="stock.group_stock_manager"/>
                 <field name="state"/>
                 <field name="imported_by"/>
                 <field name="imported_at"/>
@@ -23,19 +23,24 @@
             <form create="0" delete="0">
                 <header>
                     <button name="action_confirm" type="object" string="Update Counted Quantities" class="btn-primary"
-                            invisible="state != 'preview' or count_mode == 'historical'" confirm="Replace the existing counted quantities with these totals? Stock adjustments will still require the normal Apply action."/>
+                            groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode == 'historical'"
+                            confirm="Replace the existing counted quantities with these totals? Stock adjustments will still require the normal Apply action."/>
                     <button name="action_review_valuation" type="object" string="Review Valuation"
                             groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"/>
                     <button name="action_open_resolution" type="object" string="Resolve Valuation Blockers"
-                            groups="stock.group_stock_manager"
+                            groups="stock.group_stock_manager,account.group_account_manager"
                             invisible="state != 'preview' or count_mode != 'historical' or not valuation_issue_count"/>
+                    <button name="action_view_valuation_evidence" type="object" string="Valuation Evidence"
+                            groups="stock.group_stock_manager,account.group_account_manager"
+                            invisible="count_mode != 'historical'"/>
                     <field name="valuation_issue_count" invisible="1"/>
                     <button name="action_apply_historical" type="object" string="Apply Historical Count" class="btn-primary"
                             groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"
                             confirm="Apply the reviewed stock adjustments at the historical cutoff?"/>
                     <button name="action_view_adjustments" type="object" string="View Adjustment Moves"
-                            invisible="state != 'applied' or not move_ids"/>
-                    <button name="action_view_inventory" type="object" string="View Inventory Lines" invisible="count_mode == 'historical'"/>
+                            groups="stock.group_stock_manager" invisible="state != 'applied' or not move_ids"/>
+                    <button name="action_view_inventory" type="object" string="View Inventory Lines"
+                            groups="stock.group_stock_manager" invisible="count_mode == 'historical'"/>
                     <field name="move_ids" invisible="1"/>
                     <field name="state" widget="statusbar"/>
                 </header>
@@ -49,7 +54,7 @@
                             <field name="adjustment_reference" invisible="count_mode != 'historical'"
                                    groups="stock.group_stock_manager" placeholder="e.g. Nov Closing"/>
                             <field name="valuation_reviewed_at" invisible="count_mode != 'historical'"/>
-                            <field name="line_count"/>
+                            <field name="line_count" groups="stock.group_stock_manager"/>
                             <field name="file_data" filename="filename"/>
                             <field name="filename" invisible="1"/>
                         </group>
@@ -64,7 +69,7 @@
                     <p invisible="state != 'done'">Counted quantities have been updated. Open View Inventory Lines and use the normal Apply action when ready.</p>
                     <p invisible="state != 'preview' or count_mode != 'historical'">Review the adjustment for each count at the end of the selected date in the company timezone. Blank source rows were skipped.</p>
                     <p invisible="state != 'applied'">The reviewed historical adjustments have been applied.</p>
-                    <field name="line_ids">
+                    <field name="line_ids" groups="stock.group_stock_manager">
                         <list create="0" edit="0" delete="0">
                             <field name="source_row"/>
                             <field name="stock_line_id" optional="hide"/>

@@ -80,18 +80,6 @@
             </form>
         </field>
     </record>
-    <record id="valuation_evidence_action" model="ir.actions.act_window">
-        <field name="name">Historical Valuation Evidence</field>
-        <field name="res_model">tha.inventory.count.evidence</field>
-        <field name="view_mode">list,form</field>
-    </record>
-    <menuitem id="valuation_evidence_menu" name="Historical Valuation Evidence"
-              parent="stock.menu_stock_warehouse_mgmt" action="valuation_evidence_action"
-              groups="stock.group_stock_manager"/>
-    <menuitem id="valuation_evidence_finance_menu" name="Historical Valuation Evidence"
-              parent="account.menu_finance" action="valuation_evidence_action"
-              groups="account.group_account_manager"/>
-
     <record id="valuation_resolution_list" model="ir.ui.view">
         <field name="name">tha.inventory.count.resolution.list</field>
         <field name="model">tha.inventory.count.resolution</field>
@@ -163,12 +151,4 @@
             </form>
         </field>
     </record>
-    <record id="valuation_resolution_action" model="ir.actions.act_window">
-        <field name="name">Inventory Valuation Issues</field>
-        <field name="res_model">tha.inventory.count.resolution</field>
-        <field name="view_mode">list,form</field>
-    </record>
-    <menuitem id="valuation_resolution_finance_menu" name="Inventory Valuation Issues"
-              parent="account.menu_finance" action="valuation_resolution_action"
-              groups="account.group_account_manager"/>
 </odoo>
