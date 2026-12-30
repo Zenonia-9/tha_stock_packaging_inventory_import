@@ -96,6 +96,13 @@ and timezone. The separately labeled undated operational value is checked
 against Odoo's live AVCO and can differ because live replay uses stored
 incoming move values.
 
+When a receipt depends on live product cost, the batch provides a **Valuation
+Stability CSV**. It lists the receipt, dated valuation source and horizon,
+original value, projected value, and difference. Review all flagged receipts
+before applying. The batch blocks when an existing dated value is projected
+to change or the projected value cannot be established. Apply recomputes the
+checks before posting. Export again after refreshing the valuation review.
+
 Apply rechecks the review against live stock and valuation. Eligible AVCO
 corrections use the reviewed cutoff cost, including exact-zero deficit
 corrections and decreases from positive stock. Subsequent receipts keep their

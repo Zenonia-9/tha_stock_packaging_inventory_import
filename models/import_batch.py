@@ -40,6 +40,8 @@ class InventoryCountImport(models.Model):
     line_count = fields.Integer(compute='_compute_line_count')
     valuation_signature = fields.Char(readonly=True, copy=False)
     valuation_reviewed_at = fields.Datetime(readonly=True, copy=False)
+    valuation_stability_report = fields.Binary(string='Valuation Stability CSV', readonly=True, copy=False)
+    valuation_stability_filename = fields.Char(default='valuation-stability.csv', readonly=True)
 
     @api.depends('line_ids')
     def _compute_line_count(self):
@@ -231,7 +233,7 @@ class InventoryCountImport(models.Model):
                 if uom.compare(projected, 0) < 0 or (product.tracking == 'serial' and uom.compare(projected, 1) > 0):
                     raise UserError(_('Row %s would produce an invalid current on-hand quantity.', line.source_row))
                 staged.append((line, row, quant, projected))
-        plans, reviews = self._historical_valuation_plan(staged, effective_date)
+        plans, reviews, diagnostics = self._historical_valuation_plan(staged, effective_date)
         errors = [review['valuation_blocker'] for review in reviews.values() if review['valuation_blocker']]
         if errors:
             raise UserError(_('Review these valuation blockers before applying the batch:\n%s', '\n'.join(dict.fromkeys(errors))))
@@ -376,7 +378,8 @@ class InventoryCountImportLine(models.Model):
                 raise UserError(_('Use a nonnegative finite cost. Select the zero-cost option only for zero.'))
             approved = bool(evidence and (cost or zero))
             super(InventoryCountImportLine, line).write({**vals, 'approved_cost_by': self.env.uid if approved else False})
-        internal(batches).write({'valuation_signature': False, 'valuation_reviewed_at': False})
+        internal(batches).write({'valuation_signature': False, 'valuation_reviewed_at': False,
+                                 'valuation_stability_report': False})
         return True
 
     def unlink(self):

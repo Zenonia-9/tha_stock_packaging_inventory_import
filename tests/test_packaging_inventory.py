@@ -1,4 +1,5 @@
 import base64
+import csv
 import io
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -91,11 +92,79 @@ class TestPackagingInventory(TransactionCase):
         ])
         return quant, receipt, later
 
-    def _historical_preview(self, quant, count):
+    def _historical_preview(self, quant, count, count_date='2024-10-31'):
         data = self._edit_file(self._template(quant | self.quants), {quant.id: {5: count}})
-        batch = self.batches._preview_upload(data, 'Counts.xlsx', 'historical', '2024-10-31')
+        batch = self.batches._preview_upload(data, 'Counts.xlsx', 'historical', count_date)
         batch.action_review_valuation()
         return batch
+
+    def test_historical_avco_preflight_blocks_mutable_receipt_value(self):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        self.env.company.partner_id.tz = 'Asia/Yangon'
+        category = self.env['product.category'].create({
+            'name': 'MB 0212 replay', 'property_cost_method': 'average', 'property_valuation': 'periodic',
+        })
+        product = self.env['product.product'].create({
+            'name': 'Tray replay fixture', 'default_code': 'MB0212-TEST',
+            'is_storable': True, 'uom_id': self.unit.id, 'categ_id': category.id,
+        })
+        supplier = self.env.ref('stock.stock_location_suppliers')
+        inventory = product.property_stock_inventory
+        receipts = {}
+        moves = self.env['stock.move']
+        for date, qty, stored, purchase in [
+            ('2024-09-08 15:55:01', 24, 209760, True),
+            ('2024-09-30 15:15:32', -16, 0, False),
+            ('2024-10-06 17:26:46', 16, 142720, True),
+            ('2024-10-15 17:36:50', 16, 154240, True),
+            ('2024-10-31 11:03:23', -40, 374057.20, False),
+            ('2024-10-31 11:03:24', 16, 149622.88, False),
+            ('2024-11-17 17:06:29', 16, 156800, True),
+            ('2024-12-08 13:37:11', 16, 170400, True),
+        ]:
+            source, dest = (self.location, inventory) if qty < 0 else (
+                supplier if purchase else inventory, self.location,
+            )
+            move = self._done_count_move(product, source, dest, abs(qty), datetime.fromisoformat(date))
+            move.value = stored
+            moves |= move
+            if purchase:
+                receipts[move.id] = stored
+
+        self.env['product.value'].search([('product_id', '=', product.id)]).unlink()
+        product._update_standard_price()
+        native_quotation = type(moves)._get_value_from_quotation
+
+        def quotation(move, quantity, at_date=None):
+            if move.id in receipts:
+                return {'quantity': quantity, 'value': receipts[move.id], 'description': 'Fixture quotation'}
+            return native_quotation(move, quantity, at_date)
+
+        quant = self.env['stock.quant'].search([
+            ('product_id', '=', product.id), ('location_id', '=', self.location.id),
+        ])
+        october = datetime(2024, 10, 31, 17, 29, 59)
+        with patch.object(type(moves), '_get_value_from_quotation', quotation):
+            october_value = product._run_avco(at_date=october)[1]
+            batch = self._historical_preview(quant, 16, '2024-11-30')
+            self.assertIn('depend on live cost', batch.line_ids.valuation_blocker)
+            rows = list(csv.DictReader(io.StringIO(base64.b64decode(
+                batch.valuation_stability_report,
+            ).decode('utf-8-sig'))))
+            self.assertEqual({int(row['Move ID']) for row in rows}, {moves[5].id})
+            for row in rows:
+                self.assertAlmostEqual(float(row['Original dated value']), 158940.96, places=2)
+                self.assertAlmostEqual(float(row['Projected dated value']), 161805.72, places=2)
+                self.assertAlmostEqual(float(row['Difference']), 2864.76, places=2)
+            with self.assertRaisesRegex(UserError, 'depend on live cost'):
+                batch.action_apply_historical()
+            self.assertEqual(batch.state, 'preview')
+            self.assertFalse(batch.move_ids)
+            self.assertEqual(quant.quantity, 48)
+            self.assertAlmostEqual(product._run_avco(at_date=october)[1], october_value)
+            self.assertEqual(moves.mapped('value'), [209760, 0, 142720, 154240, 374057.20,
+                                                     149622.88, 156800, 170400])
 
     def test_historical_albumin_preview_apply_and_audit(self):
         quant, receipt, later = self._historical_fixture()

@@ -1,4 +1,7 @@
+import base64
+import csv
 import hashlib
+import io
 import json
 import logging
 import math
@@ -59,13 +62,14 @@ class InventoryCountValuation(models.Model):
                 else:
                     valid.append((line, row, quant, target))
             updates = valid
-        plans, results = self._historical_valuation_plan(updates, effective_date)
+        plans, results, diagnostics = self._historical_valuation_plan(updates, effective_date)
         results.update(invalid)
         for line in self.line_ids.browse(results):
             internal(line).write(results[line.id])
         internal(self).write({
             'valuation_signature': self._valuation_digest(plans, results),
             'valuation_reviewed_at': fields.Datetime.now(),
+            'valuation_stability_report': self._valuation_stability_csv(diagnostics),
         })
         return {
             'type': 'ir.actions.act_window', 'name': _('Historical Valuation Review'),
@@ -107,15 +111,81 @@ class InventoryCountValuation(models.Model):
         grouped = defaultdict(list)
         for line, row, quant, target in updates:
             grouped[row['identity']['product_id']].append((line, row, quant, target))
-        plans, reviews = {}, {}
+        plans, reviews, diagnostics = {}, {}, []
         for product_id, entries in grouped.items():
             product = self.env['product.product'].sudo().with_company(company).browse(product_id)
             plan, review = self._plan_product_valuation(product, entries, effective_date, global_blocker)
+            if not global_blocker and 'valuation' in product._fields and product.cost_method == 'average':
+                rows = self._valuation_stability_rows(product, plan, effective_date)
+                diagnostics.extend(rows)
+                if plan:
+                    plan['stability'] = rows
+                if any(row[-1] != 'Stable' for row in rows):
+                    reason = _('Historical incoming moves depend on live cost and their dated values may change. '
+                               'Download the valuation stability CSV from the batch.')
+                    review['valuation_blocker'] = ' '.join(filter(None, [review['valuation_blocker'], reason]))
             if plan:
                 plans[product_id] = plan
             for line, row, quant, target in entries:
                 reviews[line.id] = dict(review)
-        return plans, reviews
+        return plans, reviews, diagnostics
+
+    def _valuation_stability_rows(self, product, plan, cutoff):
+        # A product-level cost record anchors native dated standard cost, even
+        # when native Odoo falls back to its earliest record.
+        if self.env['product.value'].sudo().search_count([
+            ('company_id', '=', self.company_id.id), ('product_id', '=', product.id),
+            ('move_id', '=', False), ('lot_id', '=', False),
+        ], limit=1):
+            return []
+
+        projected_cost = None
+        if plan and not product.uom_id.is_zero(plan['current_qty']):
+            projected_cost = plan['expected_operational_value'] / plan['current_qty']
+        reporting_at = fields.Datetime.to_datetime(plan['reporting_at']) if plan else cutoff
+        rows = []
+        for move in self._valued_moves(product).filtered('is_in'):
+            horizons = {move.date, reporting_at}
+            if move.date <= cutoff:
+                horizons.add(cutoff)
+            for at_date in sorted(date for date in horizons if date >= move.date):
+                # The native valuation API accepts an explicit fallback cost.
+                # The difference isolates only the quantity priced by fallback,
+                # including a partial bill or quotation.
+                original = move._get_value_data(at_date=at_date)
+                fallback_qty = (move._get_value(at_date=at_date, forced_std_price=2)
+                                - move._get_value(at_date=at_date, forced_std_price=1))
+                if math.isclose(fallback_qty, 0, rel_tol=0, abs_tol=1e-9):
+                    continue
+                projected = (None if projected_cost is None else
+                             original['value'] + fallback_qty * (projected_cost - product.standard_price))
+                difference = None if projected is None else projected - original['value']
+                status = ('Uncertain' if difference is None else
+                          'Stable' if math.isclose(difference, 0, rel_tol=0, abs_tol=1e-9) else 'Changes')
+                rows.append([
+                    self.company_id.display_name, product.default_code or '', product.display_name,
+                    move.id, move.reference, str(move.date), str(at_date),
+                    original.get('description'), product.standard_price, projected_cost,
+                    original['value'], projected, difference, status,
+                ])
+        return rows
+
+    def _valuation_stability_csv(self, rows):
+        if not rows:
+            return False
+        output = io.StringIO(newline='')
+        writer = csv.writer(output)
+        writer.writerow([
+            'Company', 'Product code', 'Product', 'Move ID', 'Move reference', 'Move date UTC',
+            'Replay as of UTC', 'Valuation source', 'Live unit cost', 'Projected unit cost',
+            'Original dated value', 'Projected dated value', 'Difference', 'Status',
+        ])
+        for row in rows:
+            writer.writerow([
+                "'" + cell if isinstance(cell, str) and cell.lstrip().startswith(('=', '+', '-', '@'))
+                else cell for cell in row
+            ])
+        return base64.b64encode(output.getvalue().encode('utf-8-sig'))
 
     def _plan_product_valuation(self, product, entries, cutoff, global_blocker):
         company = self.company_id
@@ -385,6 +455,14 @@ class InventoryCountValuation(models.Model):
                     if currency.compare_amounts(move.value, values['value']):
                         raise UserError(_('Odoo posted a different adjustment value. The batch was rolled back.'))
                 product._update_standard_price()
+                for row in plan['stability']:
+                    move = corrections.browse(row[3])
+                    historical_value = move._get_value(at_date=fields.Datetime.to_datetime(row[6]))
+                    if not math.isclose(historical_value, row[10], rel_tol=0, abs_tol=1e-9):
+                        raise UserError(_(
+                            'The dated value of historical move %(move)s changed. The batch was rolled back.',
+                            move=move.reference or move.id,
+                        ))
                 cutoff_value = product._run_avco(at_date=cutoff)[1]
                 reporting_at = fields.Datetime.to_datetime(plan['reporting_at'])
                 actual_reporting_value = product._run_avco(at_date=reporting_at)[1]

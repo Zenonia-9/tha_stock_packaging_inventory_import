@@ -44,6 +44,9 @@
                             <field name="count_date" invisible="count_mode != 'historical'"/>
                             <field name="cutoff_timezone" invisible="count_mode != 'historical'"/>
                             <field name="valuation_reviewed_at" invisible="count_mode != 'historical'"/>
+                            <field name="valuation_stability_filename" invisible="1"/>
+                            <field name="valuation_stability_report" filename="valuation_stability_filename"
+                                   invisible="count_mode != 'historical' or not valuation_stability_report"/>
                             <field name="line_count"/>
                             <field name="file_data" filename="filename"/>
                             <field name="filename" invisible="1"/>
