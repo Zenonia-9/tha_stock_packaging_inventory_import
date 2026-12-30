@@ -187,7 +187,11 @@ class InventoryCountValuation(models.Model):
             review['valuation_blocker'] = _('%(product)s: %(reason)s', product=product.display_name, reason=reason)
             return None, review
 
-        corrections = [currency.round(delta * cost) for delta in deltas]
+        # _run_avco replays stock.move values as floats and does not round each
+        # incoming/outgoing layer to the currency quantum. Keep the planned
+        # corrections at that same precision; rounding each line here can make
+        # the projected balance drift from Odoo's replay by half a currency unit.
+        corrections = [delta * cost for delta in deltas]
         if uom.is_zero(corrected_qty):
             projected_cutoff = 0
         elif cutoff_qty < 0:
@@ -336,8 +340,13 @@ class InventoryCountValuation(models.Model):
                 product._update_standard_price()
                 cutoff_value = product._run_avco(at_date=cutoff)[1]
                 current_value = product._run_avco()[1]
-                if (currency.compare_amounts(cutoff_value, plan['cutoff_value'])
-                        or currency.compare_amounts(current_value, plan['current_value'])):
+                # Odoo's AVCO replay uses unrounded float arithmetic for move
+                # layers. Compare using a small absolute tolerance for binary
+                # float noise, while retaining currency comparison as the
+                # guard against a real monetary discrepancy.
+                tolerance = min(currency.rounding / 2, 0.005)
+                if (not math.isclose(cutoff_value, plan['cutoff_value'], rel_tol=0, abs_tol=tolerance)
+                        or not math.isclose(current_value, plan['current_value'], rel_tol=0, abs_tol=tolerance)):
                     raise UserError(_(
                         '%(product)s did not reconcile. Cutoff %(cutoff)s, expected %(expected_cutoff)s. '
                         'Current %(current)s, expected %(expected_current)s. The batch was rolled back.',
