@@ -165,6 +165,108 @@ class TestPackagingInventory(TransactionCase):
             self.assertAlmostEqual(product._run_avco(at_date=october)[1], october_value)
             self.assertEqual(moves.mapped('value'), [209760, 0, 142720, 154240, 374057.20,
                                                      149622.88, 156800, 170400])
+            action = batch.with_context(default_state='approved', default_approved_by=self.env.uid).action_resolve_valuation_blockers()
+            evidence = self.env['tha.inventory.count.evidence'].search(action['domain'])
+            self.assertEqual(evidence.move_id, moves[5])
+            self.assertEqual(evidence.state, 'draft')
+            manager = self.env['res.users'].create({
+                'name': 'Inventory Evidence Requester', 'login': 'inventory.evidence.requester',
+                'group_ids': [Command.set([self.env.ref('stock.group_stock_manager').id])],
+            })
+            with self.assertRaises(AccessError):
+                evidence.with_user(manager).action_approve()
+            evidence.write({'unit_cost': 10000, 'document': base64.b64encode(b'Finance fixture'),
+                            'reason': 'Test archived closing valuation and approval controls'})
+            evidence.action_preview_impact()
+            with self.assertRaisesRegex(UserError, 'different Accounting administrator'):
+                evidence.action_approve()
+            evidence.action_authorize_closed_impact()
+            with self.assertRaisesRegex(UserError, 'different Accounting administrator'):
+                evidence.action_approve()
+            evidence.unit_cost = 9933.81
+            self.assertFalse(evidence.authorized_by)
+            evidence.action_preview_impact()
+            operational_before = product._run_avco()
+            evidence.action_approve()
+            self.assertFalse(batch.valuation_signature)
+            self.assertEqual(product._run_avco(), operational_before)
+            batch.action_review_valuation()
+            self.assertFalse(batch.line_ids.valuation_blocker)
+            batch.action_apply_historical()
+            self.assertEqual(batch.state, 'applied')
+            self.assertEqual(quant.quantity, 32)
+            self.assertAlmostEqual(product._run_avco(at_date=october)[1], october_value)
+            self.assertAlmostEqual(product._run_avco(at_date=batch.move_ids.date)[1], 157870.48)
+            self.assertAlmostEqual(product._run_avco(at_date=batch.line_ids.valuation_reporting_at)[1], 328270.48)
+            self.assertAlmostEqual(product._run_avco()[1], 323611.44)
+            self.assertEqual(moves[5].value, 149622.88)
+
+    def _mutable_inventory_receipt_fixture(self, quantity, cost, stored):
+        if 'cost_method' not in self.env['product.product']._fields:
+            self.skipTest('Stock accounting is required for costing tests.')
+        self.env.company.partner_id.tz = 'Asia/Yangon'
+        product = self.env['product.product'].create({
+            'name': 'Mutable historic receipt', 'is_storable': True, 'uom_id': self.unit.id,
+            'categ_id': self.env['product.category'].create({
+                'name': 'Mutable historic cost', 'property_cost_method': 'average',
+                'property_valuation': 'periodic',
+            }).id,
+        })
+        receipt = self._done_count_move(product, product.property_stock_inventory, self.location,
+                                        quantity, datetime(2024, 10, 31, 16))
+        self.env['product.value'].search([('product_id', '=', product.id)]).unlink()
+        receipt.value = stored
+        product.with_context(disable_auto_revaluation=True).standard_price = cost
+        quant = self.env['stock.quant'].search([
+            ('product_id', '=', product.id), ('location_id', '=', self.location.id),
+        ])
+        return product, receipt, quant
+
+    def test_historical_zero_value_can_clear_all_stock_without_evidence(self):
+        product, receipt, quant = self._mutable_inventory_receipt_fixture(16, 0, 0)
+        batch = self._historical_preview(quant, 0, '2024-11-30')
+        self.assertFalse(batch.line_ids.valuation_blocker)
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 0)
+        self.assertEqual(product._run_avco(), (0, 0))
+        self.assertEqual(receipt.value, 0)
+
+    def test_historical_currency_noise_is_safe_until_receipts_accumulate(self):
+        if self.env.company.currency_id.rounding != 0.01:
+            self.skipTest('Requires a currency quantum of 0.01.')
+        product, receipt, quant = self._mutable_inventory_receipt_fixture(1, 416666.67, 416666.67)
+        batch = self._historical_preview(quant, 0, '2024-11-30')
+        self.assertTrue(batch.line_ids.valuation_blocker, 'Nonzero cost at zero quantity is uncertain')
+        cutoff = batch.cutoff - timedelta(seconds=1)
+        plan = {'current_qty': 3, 'expected_operational_value': 1250000,
+                'reporting_at': cutoff}
+        rows = batch._valuation_stability_rows(product, plan, cutoff)
+        self.assertEqual({row[-1] for row in rows}, {'Stable'})
+        self.assertAlmostEqual(rows[0][-2], -0.003333333, places=7)
+        second = self._done_count_move(product, product.property_stock_inventory, self.location, 1, receipt.date)
+        second.value = receipt.value
+        product.with_context(disable_auto_revaluation=True).standard_price = 416666.67
+        rows = batch._valuation_stability_rows(product, plan, cutoff)
+        self.assertEqual({row[-1] for row in rows}, {'Changes'})
+
+    def test_historical_evidence_preserves_large_receipt_dated_value(self):
+        product, receipt, quant = self._mutable_inventory_receipt_fixture(500, 2305.44, 500 * 2328.01640625)
+        batch = self._historical_preview(quant, 250, '2024-11-30')
+        self.assertIn('depend on live cost', batch.line_ids.valuation_blocker)
+        action = batch.action_resolve_valuation_blockers()
+        evidence = self.env['tha.inventory.count.evidence'].search(action['domain'])
+        self.assertAlmostEqual(evidence.original_value, 1152720, places=2)
+        self.assertAlmostEqual(evidence.projected_value, 1164008.20, places=2)
+        evidence.write({'unit_cost': 2305.44, 'document': base64.b64encode(b'Finance fixture'),
+                        'reason': 'Test approved cost against archived October closing'})
+        evidence.action_preview_impact()
+        evidence.action_approve()
+        batch.action_review_valuation()
+        batch.action_apply_historical()
+        self.assertEqual(quant.quantity, 250)
+        self.assertAlmostEqual(product._run_avco(at_date=batch.move_ids.date)[1], 576360, places=2)
+        self.assertAlmostEqual(receipt.value, 1164008.20, places=2)
+        self.assertAlmostEqual(product._run_avco()[1], receipt.value / 2, places=2)
 
     def test_historical_albumin_preview_apply_and_audit(self):
         quant, receipt, later = self._historical_fixture()

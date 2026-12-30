@@ -1,14 +1,15 @@
 {
     'name': 'Physical Inventory Counts by Packaging',
-    'version': '19.0.1.2.8',
+    'version': '19.0.1.2.9',
     'category': 'Inventory/Inventory',
     'summary': 'Create or update physical inventory lines from one-row packaging counts',
-    'depends': ['stock'],
+    'depends': ['stock_account'],
     'external_dependencies': {'python': ['openpyxl', 'xlsxwriter']},
     'data': [
         'security/ir.model.access.csv',
         'security/security.xml',
         'views/import_batch_views.xml',
+        'views/valuation_evidence_views.xml',
         'wizard/upload_views.xml',
         'wizard/download_views.xml',
         'views/stock_quant_views.xml',

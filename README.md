@@ -103,6 +103,22 @@ before applying. The batch blocks when an existing dated value is projected
 to change or the projected value cannot be established. Apply recomputes the
 checks before posting. Export again after refreshing the valuation review.
 
+For a receipt with mutable historical cost, open **Resolve Valuation Blockers**
+on the batch. Enter a documented cost per valuation unit, attach the archived
+report or Finance evidence, and record the reason. **Preview Financial Impact**
+compares the company's native dated AVCO and the primary report calculation at
+the preceding monthly closings and the reporting cutoff. Compare the preview
+against the attached archived reports before approving. Accounting
+administrators approve evidence from the resolution form or Accounting's
+**Historical Valuation Evidence** menu. A change at a preceding closing
+requires explicit authorization by a different Accounting administrator.
+Editing the evidence or a changed replay invalidates the preview or authorization.
+
+Approved evidence is immutable and supplies only the otherwise unresolved
+cost for that receipt during dated replay, effective from the receipt date.
+The approval changes neither the stored receipt value nor accounting entries.
+Rerun **Review Valuation** after approval, then apply the batch.
+
 Apply rechecks the review against live stock and valuation. Eligible AVCO
 corrections use the reviewed cutoff cost, including exact-zero deficit
 corrections and decreases from positive stock. Subsequent receipts keep their

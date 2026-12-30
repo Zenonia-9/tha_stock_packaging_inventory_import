@@ -14,4 +14,9 @@
         <field name="model_id" ref="model_tha_inventory_count_import_line"/>
         <field name="domain_force">[('company_id', 'in', company_ids)]</field>
     </record>
+    <record id="count_evidence_company_rule" model="ir.rule">
+        <field name="name">Historical valuation evidence by company</field>
+        <field name="model_id" ref="model_tha_inventory_count_evidence"/>
+        <field name="domain_force">[('company_id', 'in', company_ids)]</field>
+    </record>
 </odoo>

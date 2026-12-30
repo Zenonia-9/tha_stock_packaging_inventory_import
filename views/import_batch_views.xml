@@ -26,6 +26,8 @@
                             invisible="state != 'preview' or count_mode == 'historical'" confirm="Replace the existing counted quantities with these totals? Stock adjustments will still require the normal Apply action."/>
                     <button name="action_review_valuation" type="object" string="Review Valuation"
                             groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"/>
+                    <button name="action_resolve_valuation_blockers" type="object" string="Resolve Valuation Blockers"
+                            groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"/>
                     <button name="action_apply_historical" type="object" string="Apply Historical Count" class="btn-primary"
                             groups="stock.group_stock_manager" invisible="state != 'preview' or count_mode != 'historical'"
                             confirm="Apply the reviewed stock adjustments at the historical cutoff?"/>

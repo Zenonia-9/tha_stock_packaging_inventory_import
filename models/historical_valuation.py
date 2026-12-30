@@ -70,6 +70,7 @@ class InventoryCountValuation(models.Model):
             'valuation_signature': self._valuation_digest(plans, results),
             'valuation_reviewed_at': fields.Datetime.now(),
             'valuation_stability_report': self._valuation_stability_csv(diagnostics),
+            'valuation_stability_rows': diagnostics,
         })
         return {
             'type': 'ir.actions.act_window', 'name': _('Historical Valuation Review'),
@@ -128,7 +129,25 @@ class InventoryCountValuation(models.Model):
                 plans[product_id] = plan
             for line, row, quant, target in entries:
                 reviews[line.id] = dict(review)
+        stable = [row for row in diagnostics if row[-1] == 'Stable' and row[-2]]
+        if not self.company_id.currency_id.is_zero(self._stability_difference(stable)):
+            affected = {self.env['stock.move'].browse(row[3]).product_id.id for row in stable}
+            for row in stable:
+                row[-1] = 'Changes'
+            for product_id in affected:
+                for line, row, quant, target in grouped[product_id]:
+                    reviews[line.id]['valuation_blocker'] = _(
+                        'Cumulative dated valuation differences in this batch exceed currency precision. '
+                        'Download the valuation stability CSV from the batch.'
+                    )
         return plans, reviews, diagnostics
+
+    @staticmethod
+    def _stability_difference(rows):
+        by_move = defaultdict(float)
+        for row in rows:
+            by_move[row[3]] = max(by_move[row[3]], abs(row[-2] or 0))
+        return sum(by_move.values())
 
     def _valuation_stability_rows(self, product, plan, cutoff):
         # A product-level cost record anchors native dated standard cost, even
@@ -142,6 +161,12 @@ class InventoryCountValuation(models.Model):
         projected_cost = None
         if plan and not product.uom_id.is_zero(plan['current_qty']):
             projected_cost = plan['expected_operational_value'] / plan['current_qty']
+        elif (plan and product.standard_price == 0 and plan['cutoff_value'] == 0
+              and plan['expected_operational_value'] == 0 and product._run_avco() == (0, 0)
+              and not any(self._valued_moves(product).mapped('value'))):
+            # Native replay can retain the last average after an issue empties
+            # stock. Only project zero when both that average and value are zero.
+            projected_cost = 0
         reporting_at = fields.Datetime.to_datetime(plan['reporting_at']) if plan else cutoff
         rows = []
         for move in self._valued_moves(product).filtered('is_in'):
@@ -157,17 +182,25 @@ class InventoryCountValuation(models.Model):
                                 - move._get_value(at_date=at_date, forced_std_price=1))
                 if math.isclose(fallback_qty, 0, rel_tol=0, abs_tol=1e-9):
                     continue
+                if move._tha_dated_evidence(at_date):
+                    continue
                 projected = (None if projected_cost is None else
                              original['value'] + fallback_qty * (projected_cost - product.standard_price))
                 difference = None if projected is None else projected - original['value']
                 status = ('Uncertain' if difference is None else
-                          'Stable' if math.isclose(difference, 0, rel_tol=0, abs_tol=1e-9) else 'Changes')
+                          'Stable' if self.company_id.currency_id.is_zero(difference) else 'Changes')
                 rows.append([
                     self.company_id.display_name, product.default_code or '', product.display_name,
                     move.id, move.reference, str(move.date), str(at_date),
                     original.get('description'), product.standard_price, projected_cost,
                     original['value'], projected, difference, status,
                 ])
+        # Count each receipt once even if the review probed several dates.
+        # Sum magnitudes so rounding deltas cannot offset each other.
+        if not self.company_id.currency_id.is_zero(self._stability_difference(rows)):
+            for row in rows:
+                if row[-1] == 'Stable' and row[-2]:
+                    row[-1] = 'Changes'
         return rows
 
     def _valuation_stability_csv(self, rows):
@@ -408,6 +441,7 @@ class InventoryCountValuation(models.Model):
 
     def _apply_valuation_plan(self, moves, plans, cutoff):
         currency = self.company_id.currency_id
+        actual_differences = defaultdict(float)
         for product_id, plan in plans.items():
             corrections = moves.sudo().filtered(lambda move: move.product_id.id == product_id)
             if corrections.account_move_id or (
@@ -458,11 +492,16 @@ class InventoryCountValuation(models.Model):
                 for row in plan['stability']:
                     move = corrections.browse(row[3])
                     historical_value = move._get_value(at_date=fields.Datetime.to_datetime(row[6]))
-                    if not math.isclose(historical_value, row[10], rel_tol=0, abs_tol=1e-9):
+                    if not currency.is_zero(historical_value - row[10]):
                         raise UserError(_(
                             'The dated value of historical move %(move)s changed. The batch was rolled back.',
                             move=move.reference or move.id,
                         ))
+                    actual_differences[move.id] = max(
+                        actual_differences[move.id], abs(historical_value - row[10]),
+                    )
+                if not currency.is_zero(sum(actual_differences.values())):
+                    raise UserError(_('Cumulative historical valuation changed. The batch was rolled back.'))
                 cutoff_value = product._run_avco(at_date=cutoff)[1]
                 reporting_at = fields.Datetime.to_datetime(plan['reporting_at'])
                 actual_reporting_value = product._run_avco(at_date=reporting_at)[1]

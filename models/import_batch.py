@@ -41,6 +41,7 @@ class InventoryCountImport(models.Model):
     valuation_signature = fields.Char(readonly=True, copy=False)
     valuation_reviewed_at = fields.Datetime(readonly=True, copy=False)
     valuation_stability_report = fields.Binary(string='Valuation Stability CSV', readonly=True, copy=False)
+    valuation_stability_rows = fields.Json(readonly=True, copy=False)
     valuation_stability_filename = fields.Char(default='valuation-stability.csv', readonly=True)
 
     @api.depends('line_ids')
@@ -379,7 +380,7 @@ class InventoryCountImportLine(models.Model):
             approved = bool(evidence and (cost or zero))
             super(InventoryCountImportLine, line).write({**vals, 'approved_cost_by': self.env.uid if approved else False})
         internal(batches).write({'valuation_signature': False, 'valuation_reviewed_at': False,
-                                 'valuation_stability_report': False})
+                                 'valuation_stability_report': False, 'valuation_stability_rows': False})
         return True
 
     def unlink(self):

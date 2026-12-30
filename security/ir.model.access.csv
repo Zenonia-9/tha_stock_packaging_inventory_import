@@ -4,3 +4,6 @@ access_count_import_manager,Packaging count import manager,model_tha_inventory_c
 access_count_import_line_manager,Packaging count import line manager,model_tha_inventory_count_import_line,stock.group_stock_manager,1,1,1,0
 access_count_upload_manager,Packaging count upload manager,model_tha_inventory_count_upload,stock.group_stock_manager,1,1,1,1
 access_count_download_manager,Packaging count download manager,model_tha_inventory_count_download,stock.group_stock_manager,1,1,1,1
+access_count_evidence_stock,Historical evidence inventory administrator,model_tha_inventory_count_evidence,stock.group_stock_manager,1,1,1,0
+access_count_evidence_finance,Historical evidence accounting administrator,model_tha_inventory_count_evidence,account.group_account_manager,1,1,0,0
+access_count_import_finance,Historical batch accounting review,model_tha_inventory_count_import,account.group_account_manager,1,0,0,0
