@@ -272,6 +272,7 @@ class TestPackagingInventory(TransactionCase):
 
     def test_bulk_resolution_replays_together_and_reuses_confirmed_costs(self):
         product, first, quant = self._mutable_inventory_receipt_fixture(10, 10, 110)
+        product.default_code = 'PREVIEW-TEST'
         second = self._done_count_move(product, product.property_stock_inventory, self.location,
                                        10, first.date + timedelta(seconds=1))
         second.value = 110
@@ -283,6 +284,17 @@ class TestPackagingInventory(TransactionCase):
         self.assertFalse(wizard.document)
         self.assertEqual(batch.action_open_resolution()['res_id'], wizard.id)
         self.assertFalse(wizard.requires_finance)
+        self.assertTrue(wizard.can_confirm)
+        self.assertEqual(wizard.preview_status, 'ready')
+        self.assertIn('Closing Date Summary', wizard.preview_tables)
+        self.assertIn('Product Details', wizard.preview_tables)
+        self.assertIn('PREVIEW-TEST', wizard.preview_tables)
+        wizard.action_show_differences()
+        self.assertIn('Closing Date Summary', wizard.preview_tables)
+        self.assertIn('No products with valuation differences', wizard.preview_tables)
+        self.assertNotIn('PREVIEW-TEST', wizard.preview_tables)
+        self.assertTrue(wizard.can_confirm)
+        wizard.action_show_all_products()
         accountant = self.env['res.users'].create({
             'name': 'Accounting Batch Reviewer', 'login': 'accounting.batch.reviewer',
             'group_ids': [Command.set([self.env.ref('account.group_account_manager').id])],
@@ -299,11 +311,29 @@ class TestPackagingInventory(TransactionCase):
         self.assertEqual(action['domain'], [('batch_id', '=', batch.id)])
         finance_evidence = self.env[action['res_model']].with_user(accountant).search(action['domain'])
         self.assertEqual(finance_evidence, wizard.evidence_ids)
+        draft = wizard.evidence_ids[0]
+        draft.unit_cost = -1
+        self.assertFalse(wizard.preview_data)
+        self.assertFalse(wizard.can_confirm)
+        wizard.action_preview_all()
+        self.assertEqual(wizard.preview_status, 'blocked')
+        self.assertIn('nonnegative', wizard.preview_message)
+        self.assertFalse(wizard.preview_tables)
+        with self.assertRaises(UserError):
+            wizard.action_confirm_all()
+        self.assertEqual(draft.state, 'draft')
         vals = {'evidence_ids': [Command.update(record.id, {'unit_cost': 10.01})
                                  for record in wizard.evidence_ids]}
         wizard.write(vals)
+        self.assertFalse(wizard.preview_failure)
+        self.assertFalse(wizard.can_confirm)
         wizard.action_preview_all()
         self.assertTrue(wizard.changes_closed)
+        self.assertEqual(wizard.preview_status, 'review')
+        self.assertFalse(wizard.can_confirm)
+        self.assertIn('Review Required', wizard.preview_tables)
+        with self.assertRaisesRegex(UserError, 'different Accounting administrator'):
+            wizard.action_confirm_all()
         october = next(row for row in wizard.preview_data['totals'] if row[0] == '2024-10-31')
         self.assertAlmostEqual(october[2], 0.20, places=2)
         manager = self.env['res.users'].create({

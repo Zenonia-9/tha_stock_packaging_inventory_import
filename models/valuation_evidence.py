@@ -6,7 +6,7 @@ import pytz
 
 from odoo import _, api, Command, fields, models
 from odoo.exceptions import AccessError, UserError
-from odoo.tools import date_utils
+from odoo.tools import date_utils, format_date
 
 from .common import MAX_FILE_BYTES, internal, require_internal, require_manager
 
@@ -68,9 +68,13 @@ class HistoricalValuationEvidence(models.Model):
         return super(HistoricalValuationEvidence, records).create(vals_list)
 
     def write(self, vals):
-        if set(vals) - _INPUTS:
+        editing = not (set(vals) - _INPUTS)
+        if not editing:
             require_internal(self.env)
         else:
+            resolutions = self.resolution_id
+            for resolution in resolutions.sorted(lambda record: record.batch_id.id):
+                resolution._lock_scope()
             self.sorted('id').lock_for_update()
             self.invalidate_recordset(['state'])
             if any(r.state != 'draft' or r.company_id != self.env.company for r in self):
@@ -78,7 +82,10 @@ class HistoricalValuationEvidence(models.Model):
             if vals.get('document') and len(vals['document']) > 4 * ((MAX_FILE_BYTES + 2) // 3):
                 raise UserError(_('Attach Finance evidence of 10 MB or less.'))
             vals = dict(vals, impact=False, impact_data=False, authorized_by=False, authorized_at=False)
-        return super().write(vals)
+        result = super().write(vals)
+        if editing and resolutions:
+            internal(resolutions).write(resolutions._preview_reset_values())
+        return result
 
     def action_open_move(self):
         self.ensure_one()
@@ -366,6 +373,16 @@ class HistoricalValuationResolution(models.Model):
     document_name = fields.Char()
     preview_data = fields.Json(readonly=True)
     preview_summary = fields.Text(readonly=True)
+    preview_failure = fields.Text(readonly=True)
+    preview_status = fields.Selection([
+        ('ready', 'Ready to Confirm'),
+        ('review', 'Accounting Review Required'),
+        ('blocked', 'Cannot Confirm'),
+    ], compute='_compute_preview_status')
+    preview_message = fields.Char(compute='_compute_preview_status')
+    can_confirm = fields.Boolean(compute='_compute_preview_status')
+    differences_only = fields.Boolean(readonly=True)
+    preview_tables = fields.Html(compute='_compute_preview_tables', sanitize=False)
     requires_finance = fields.Boolean(readonly=True)
     changes_closed = fields.Boolean(readonly=True)
     pending_count = fields.Integer(compute='_compute_pending_count')
@@ -381,6 +398,75 @@ class HistoricalValuationResolution(models.Model):
                 lambda row: row.state == 'draft' and row.move_id.id in active_ids
             ))
             wizard.archive_locked = any(row.state == 'approved' for row in wizard.evidence_ids)
+
+    @api.depends_context('uid', 'company')
+    @api.depends('preview_data', 'preview_failure', 'pending_count', 'authorized_by', 'batch_id.state')
+    def _compute_preview_status(self):
+        for wizard in self:
+            data = wizard.preview_data
+            wizard.can_confirm = False
+            if wizard.preview_failure:
+                wizard.preview_status = 'blocked'
+                wizard.preview_message = wizard.preview_failure
+            elif not wizard.pending_count or wizard.batch_id.state != 'preview':
+                wizard.preview_status = False
+                wizard.preview_message = False
+            elif wizard.company_id != self.env.company:
+                wizard.preview_status = 'blocked'
+                wizard.preview_message = _('Switch to the company that owns this batch.')
+            elif not data:
+                wizard.preview_status = 'blocked'
+                wizard.preview_message = _('Run Preview All to verify the current costs.')
+            else:
+                issue = wizard._confirmation_issue(data)
+                wizard.can_confirm = not issue
+                wizard.preview_status = 'review' if issue else 'ready'
+                wizard.preview_message = (issue[1] if issue else
+                                          _('The current preview is verified. You can confirm these costs.'))
+
+    @api.depends('preview_data', 'differences_only')
+    def _compute_preview_tables(self):
+        for wizard in self:
+            data = wizard.preview_data
+            if not data:
+                wizard.preview_tables = False
+                continue
+            currency = wizard.currency_id
+            products = self.env['product.product'].browse([
+                row[0] for row in data['products']
+            ]).exists()
+            by_id = {product.id: product for product in products}
+            details, changed_days = [], set()
+            for product_id, label, rows in data['products']:
+                product = by_id.get(product_id)
+                for day, prior, qty, native_before, native_after, before, after, cost_before, cost_after in rows:
+                    changed = bool(currency.compare_amounts(before, after)
+                                   or not math.isclose(native_before, native_after, rel_tol=0, abs_tol=1e-9)
+                                   or (prior and not math.isclose(cost_before, cost_after, rel_tol=0, abs_tol=1e-9)))
+                    if changed:
+                        changed_days.add(day)
+                    if changed or not wizard.differences_only:
+                        details.append({
+                            'code': product.default_code if product else '',
+                            'name': product.name if product else label,
+                            'date': format_date(self.env, day), 'before': currency.format(before),
+                            'after': currency.format(after), 'difference': currency.format(after - before),
+                            'changed': changed,
+                        })
+            totals = [{
+                'date': format_date(self.env, day), 'difference': currency.format(report),
+                'changed': day in changed_days or not currency.is_zero(report),
+            } for day, native, report in data['totals']]
+            wizard.preview_tables = self.env['ir.qweb']._render(
+                'tha_stock_packaging_inventory_import.financial_preview_tables',
+                {'totals': totals, 'details': details},
+            )
+
+    @api.model
+    def _preview_reset_values(self):
+        return {'preview_data': False, 'preview_summary': False, 'preview_failure': False,
+                'requires_finance': False, 'changes_closed': False,
+                'authorized_by': False, 'authorized_at': False}
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -406,8 +492,7 @@ class HistoricalValuationResolution(models.Model):
                     raise UserError(_('The shared report is retained with the confirmed resolutions.'))
             if vals.get('document') and len(vals['document']) > 4 * ((MAX_FILE_BYTES + 2) // 3):
                 raise UserError(_('Attach a report of 10 MB or less.'))
-            vals = dict(vals, preview_data=False, preview_summary=False,
-                        authorized_by=False, authorized_at=False)
+            vals = dict(vals, **self._preview_reset_values())
         return super().write(vals)
 
     def _open(self):
@@ -489,8 +574,15 @@ class HistoricalValuationResolution(models.Model):
         return hashlib.sha256(document.encode() if isinstance(document, str) else document).hexdigest()
 
     def action_preview_all(self):
-        proposals = self._proposals()
-        result = self._bulk_snapshot(proposals)
+        self._lock_scope()
+        try:
+            with self.env.cr.savepoint():
+                result = self._bulk_snapshot(self._proposals())
+        except AccessError:
+            raise
+        except UserError as error:
+            internal(self).write(dict(self._preview_reset_values(), preview_failure=str(error)))
+            return self._open()
         if result['closed']:
             summary = _('A previous closing valuation would change. Two Accounting administrators must review it.')
         elif result['finance']:
@@ -505,17 +597,36 @@ class HistoricalValuationResolution(models.Model):
             lines.extend(f'{day}: {self.currency_id.format(before)} → {self.currency_id.format(after)}'
                          for day, _, _, _, _, before, after, _, _ in rows)
         values = {'preview_data': result, 'preview_summary': '\n'.join(lines),
-                  'requires_finance': result['finance'], 'changes_closed': result['closed']}
+                  'preview_failure': False, 'requires_finance': result['finance'], 'changes_closed': result['closed']}
         if result != self.preview_data:
             values.update(authorized_by=False, authorized_at=False)
         internal(self).write(values)
         return self._open()
 
+    def action_show_differences(self):
+        self._lock_scope()
+        internal(self).write({'differences_only': True})
+        return self._open()
+
+    def action_show_all_products(self):
+        self._lock_scope()
+        internal(self).write({'differences_only': False})
+        return self._open()
+
     def _verified(self, proposals):
+        if self.preview_failure or not self.preview_data:
+            raise UserError(_('Use Preview All again before confirming.'))
         result = self._bulk_snapshot(proposals)
         if result != self.preview_data:
             raise UserError(_('The costs or inventory changed. Use Preview All again before confirming.'))
         return result
+
+    def _confirmation_issue(self, result):
+        if result['finance'] and not self.env.user.has_group('account.group_account_manager'):
+            return AccessError, _('Ask an Accounting administrator to review and confirm this preview.')
+        if result['closed'] and (not self.authorized_by or self.authorized_by == self.env.user):
+            return UserError, _('A different Accounting administrator must first authorize the closed valuation change.')
+        return None
 
     def action_authorize_all(self):
         if not self.env.user.has_group('account.group_account_manager'):
@@ -528,11 +639,10 @@ class HistoricalValuationResolution(models.Model):
     def action_confirm_all(self):
         proposals = self._proposals()
         result = self._verified(proposals)
-        finance = self.env.user.has_group('account.group_account_manager')
-        if result['finance'] and not finance:
-            raise AccessError(_('Ask an Accounting administrator to review and confirm this preview.'))
-        if result['closed'] and (not self.authorized_by or self.authorized_by == self.env.user):
-            raise UserError(_('A different Accounting administrator must first authorize the closed valuation change.'))
+        issue = self._confirmation_issue(result)
+        if issue:
+            error, message = issue
+            raise error(message)
         with self.env.cr.savepoint():
             for record in proposals:
                 reason = (_('Finance confirmed this dated cost after reviewing the combined valuation preview.')

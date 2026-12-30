@@ -114,7 +114,10 @@ could change. Open **Resolve Valuation Blockers** to preview them together.
 Suggestions preserve the receipt's existing dated cost and remain proposals
 until confirmed. The preview replays the proposals together, including the
 change per product and in total at the previous closings and reporting cutoff.
-Use **Preview All** again after changing a proposed cost.
+The financial preview separates closing totals from product details. Use
+**Show Differences Only** to focus on changes while keeping the closing totals
+visible. Editing a proposed cost clears the preview and any authorization
+based on it. Run **Preview All** again before confirming.
 Existing batches from earlier versions pick up their active drafts when you
 review the batch or open **Resolve Valuation Blockers**. Costs and evidence
 already entered on a draft are retained.

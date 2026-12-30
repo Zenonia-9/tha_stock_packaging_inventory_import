@@ -100,23 +100,21 @@
                 <header>
                     <button name="action_preview_all" type="object" string="Preview All" invisible="not pending_count"/>
                     <button name="action_confirm_all" type="object" string="Confirm All" class="btn-primary"
-                            groups="stock.group_stock_manager,!account.group_account_manager"
-                            invisible="not pending_count or not preview_summary or requires_finance"/>
-                    <button name="action_confirm_all" type="object" string="Confirm All" class="btn-primary"
-                            groups="account.group_account_manager"
-                            invisible="not pending_count or not preview_summary"
+                            groups="stock.group_stock_manager,account.group_account_manager"
+                            invisible="not can_confirm"
                             confirm="Confirm these costs together using the current preview?"/>
                     <button name="action_authorize_all" type="object" string="Authorize Closed Period Change"
-                            groups="account.group_account_manager"
-                            invisible="not pending_count or not preview_summary or not changes_closed"
+                            groups="account.group_account_manager" invisible="not pending_count or not changes_closed"
                             confirm="Authorize the displayed closed valuation changes? A different Accounting administrator must confirm them."/>
                 </header>
-                <sheet>
+                <div class="w-100">
                     <group>
                         <field name="batch_id" readonly="1"/>
                         <field name="company_id"/>
                         <field name="pending_count" string="Costs to Confirm"/>
-                        <field name="requires_finance" invisible="1"/>
+                        <field name="can_confirm" invisible="1"/>
+                        <field name="preview_status" invisible="1"/>
+                        <field name="differences_only" invisible="1"/>
                         <field name="changes_closed" invisible="1"/>
                         <field name="archive_locked" invisible="1"/>
                     </group>
@@ -134,9 +132,24 @@
                             <field name="state"/>
                         </list>
                     </field>
-                    <group string="Financial Preview" invisible="not preview_summary">
-                        <field name="preview_summary" nolabel="1"/>
-                    </group>
+                    <section class="mt-3 w-100" invisible="not preview_status">
+                        <h3 class="h5 mb-2">Financial Preview</h3>
+                        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                            <span class="badge text-bg-success" invisible="preview_status != 'ready'">Ready to Confirm</span>
+                            <span class="badge text-bg-warning" invisible="preview_status != 'review'">Accounting Review Required</span>
+                            <span class="badge text-bg-danger" invisible="preview_status != 'blocked'">Cannot Confirm</span>
+                            <field name="preview_message" nolabel="1"/>
+                            <span class="btn btn-secondary btn-sm disabled ms-auto" role="button" aria-disabled="true"
+                                  invisible="can_confirm or not pending_count">Confirm All</span>
+                        </div>
+                        <div class="mb-2" invisible="not preview_tables">
+                            <button name="action_show_differences" type="object" string="Show Differences Only"
+                                    class="btn btn-secondary btn-sm" invisible="differences_only"/>
+                            <button name="action_show_all_products" type="object" string="Show All Products"
+                                    class="btn btn-secondary btn-sm" invisible="not differences_only"/>
+                        </div>
+                        <field name="preview_tables" nolabel="1" readonly="1" class="w-100"/>
+                    </section>
                     <notebook>
                         <page string="Advanced Details">
                             <group>
@@ -147,8 +160,68 @@
                             </group>
                         </page>
                     </notebook>
-                </sheet>
+                </div>
             </form>
         </field>
     </record>
+
+    <template id="financial_preview_tables" name="Historical valuation financial preview">
+        <div class="w-100">
+            <h4 class="h6 mb-1">Closing Date Summary</h4>
+            <div class="table-responsive mb-3">
+                <table class="table table-sm table-hover align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th scope="col">Closing Date</th>
+                            <th scope="col" class="text-end">Total Valuation Difference</th>
+                            <th scope="col">Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr t-foreach="totals" t-as="row">
+                            <td t-out="row['date']"/>
+                            <td class="text-end" t-out="row['difference']"/>
+                            <td>
+                                <span t-if="row['changed']" class="badge text-bg-warning">Review Required</span>
+                                <span t-else="" class="badge text-bg-success">Unchanged</span>
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            <h4 class="h6 mb-1">Product Details</h4>
+            <div class="table-responsive">
+                <table class="table table-sm table-hover align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th scope="col">Product Code</th>
+                            <th scope="col">Product Name</th>
+                            <th scope="col">Closing Date</th>
+                            <th scope="col" class="text-end">Before Value</th>
+                            <th scope="col" class="text-end">After Value</th>
+                            <th scope="col" class="text-end">Difference</th>
+                            <th scope="col">Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr t-foreach="details" t-as="row">
+                            <td class="text-nowrap" t-out="row['code']"/>
+                            <td t-out="row['name']"/>
+                            <td class="text-nowrap" t-out="row['date']"/>
+                            <td class="text-end text-nowrap" t-out="row['before']"/>
+                            <td class="text-end text-nowrap" t-out="row['after']"/>
+                            <td class="text-end text-nowrap" t-out="row['difference']"/>
+                            <td>
+                                <span t-if="row['changed']" class="badge text-bg-warning">Review Required</span>
+                                <span t-else="" class="badge text-bg-success">Unchanged</span>
+                            </td>
+                        </tr>
+                        <tr t-if="not details">
+                            <td colspan="7" class="text-muted">No products with valuation differences.</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </template>
 </odoo>
